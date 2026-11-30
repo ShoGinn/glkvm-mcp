@@ -47,6 +47,134 @@ _MAX_TYPE_TEXT_CHARS = 9_000
 _MAX_TYPE_TEXT_OPERATION_TIMEOUT_S = 300.0
 _MAX_TYPE_TEXT_DELAY_S = 0.1
 _KEY_RELEASE_TIMEOUT_S = 5.0
+# Reserve time after the typing deadline for an in-flight key_tap release and
+# a possible held-Shift release. Both use the same bounded cleanup allowance.
+_TYPE_TEXT_CLEANUP_ALLOWANCE_S = 2 * _KEY_RELEASE_TIMEOUT_S
+_TYPE_TEXT_LAYOUT_EVENT_ESTIMATE_S = 0.05
+_TYPE_TEXT_LAYOUT_CHAR_HOLD_S = 0.01
+KEYBOARD_LAYOUT = os.environ.get("GLKVM_KEYBOARD_LAYOUT", "").lower()
+
+
+# These are KeyboardEvent.code positions; the target OS applies its selected
+# layout. The UK table follows the upstream PC/Windows mapping.
+_LETTERS = {
+    **{chr(ord("a") + i): (f"Key{chr(ord('A') + i)}", False) for i in range(26)},
+    **{chr(ord("A") + i): (f"Key{chr(ord('A') + i)}", True) for i in range(26)},
+}
+
+_UK_PUNCT = {
+    " ": ("Space", False),
+    "\t": ("Tab", False),
+    "\n": ("Enter", False),
+    "1": ("Digit1", False),
+    "!": ("Digit1", True),
+    "2": ("Digit2", False),
+    '"': ("Digit2", True),
+    "3": ("Digit3", False),
+    "£": ("Digit3", True),
+    "4": ("Digit4", False),
+    "$": ("Digit4", True),
+    "5": ("Digit5", False),
+    "%": ("Digit5", True),
+    "6": ("Digit6", False),
+    "^": ("Digit6", True),
+    "7": ("Digit7", False),
+    "&": ("Digit7", True),
+    "8": ("Digit8", False),
+    "*": ("Digit8", True),
+    "9": ("Digit9", False),
+    "(": ("Digit9", True),
+    "0": ("Digit0", False),
+    ")": ("Digit0", True),
+    "-": ("Minus", False),
+    "_": ("Minus", True),
+    "=": ("Equal", False),
+    "+": ("Equal", True),
+    "[": ("BracketLeft", False),
+    "{": ("BracketLeft", True),
+    "]": ("BracketRight", False),
+    "}": ("BracketRight", True),
+    ";": ("Semicolon", False),
+    ":": ("Semicolon", True),
+    "'": ("Quote", False),
+    "@": ("Quote", True),
+    "#": ("Backslash", False),
+    "~": ("Backslash", True),
+    "\\": ("IntlBackslash", False),
+    "|": ("IntlBackslash", True),
+    ",": ("Comma", False),
+    "<": ("Comma", True),
+    ".": ("Period", False),
+    ">": ("Period", True),
+    "/": ("Slash", False),
+    "?": ("Slash", True),
+    "`": ("Backquote", False),
+    "¬": ("Backquote", True),
+}
+
+_US_PUNCT = {
+    " ": ("Space", False),
+    "\t": ("Tab", False),
+    "\n": ("Enter", False),
+    "1": ("Digit1", False),
+    "!": ("Digit1", True),
+    "2": ("Digit2", False),
+    "@": ("Digit2", True),
+    "3": ("Digit3", False),
+    "#": ("Digit3", True),
+    "4": ("Digit4", False),
+    "$": ("Digit4", True),
+    "5": ("Digit5", False),
+    "%": ("Digit5", True),
+    "6": ("Digit6", False),
+    "^": ("Digit6", True),
+    "7": ("Digit7", False),
+    "&": ("Digit7", True),
+    "8": ("Digit8", False),
+    "*": ("Digit8", True),
+    "9": ("Digit9", False),
+    "(": ("Digit9", True),
+    "0": ("Digit0", False),
+    ")": ("Digit0", True),
+    "-": ("Minus", False),
+    "_": ("Minus", True),
+    "=": ("Equal", False),
+    "+": ("Equal", True),
+    "[": ("BracketLeft", False),
+    "{": ("BracketLeft", True),
+    "]": ("BracketRight", False),
+    "}": ("BracketRight", True),
+    ";": ("Semicolon", False),
+    ":": ("Semicolon", True),
+    "'": ("Quote", False),
+    '"': ("Quote", True),
+    "\\": ("Backslash", False),
+    "|": ("Backslash", True),
+    ",": ("Comma", False),
+    "<": ("Comma", True),
+    ".": ("Period", False),
+    ">": ("Period", True),
+    "/": ("Slash", False),
+    "?": ("Slash", True),
+    "`": ("Backquote", False),
+    "~": ("Backquote", True),
+}
+
+_LAYOUTS = {
+    "uk": {**_LETTERS, **_UK_PUNCT},
+    "us": {**_LETTERS, **_US_PUNCT},
+}
+
+
+def configured_keyboard_layout() -> str | None:
+    """Resolve startup layout configuration, preserving the printer default."""
+    if KEYBOARD_LAYOUT == "":
+        return None
+    if KEYBOARD_LAYOUT not in _LAYOUTS:
+        raise GlkvmError(
+            "configured keyboard layout is unsupported", category="validation"
+        )
+    return KEYBOARD_LAYOUT
 
 
 def detect_horizontal_pillarbox(img: PILImage.Image) -> tuple[int, int]:
@@ -439,22 +567,61 @@ class GlkvmClient:
             await self.key_up(k)
             await asyncio.sleep(0.02)
 
-    async def type_text(self, text: str, delay: float = 0.02) -> None:
-        """Unicode typing via kvmd's server-side keysym printer."""
+    def _validate_type_text(self, text: str, delay: float, layout: str | None) -> float:
+        if not 0.0 <= delay <= _MAX_TYPE_TEXT_DELAY_S:
+            raise GlkvmError("typing delay is out of range", category="validation")
         if not text:
-            return
+            return 0.0
         if len(text) > _MAX_TYPE_TEXT_CHARS:
             raise GlkvmError(
                 "typing request exceeds the character limit", category="validation"
             )
-        if not 0.0 <= delay <= _MAX_TYPE_TEXT_DELAY_S:
-            raise GlkvmError("typing delay is out of range", category="validation")
         try:
             text.encode("utf-8")
         except UnicodeEncodeError:
             raise GlkvmError(
                 "typing request contains invalid Unicode", category="validation"
             ) from None
+
+        if layout is not None:
+            table = _LAYOUTS[layout]
+            if any(char not in table for char in text):
+                raise GlkvmError(
+                    "typing request contains characters unsupported by the configured layout",
+                    category="validation",
+                )
+            # CapsLock changes letter shift requirements. Bound the request for
+            # both possible states before reading target state or sending input.
+            worst_shift_transitions = 0
+            for caps_lock in (False, True):
+                transitions = 0
+                shift_held = False
+                for char in text:
+                    _key, shifted = table[char]
+                    if _key.startswith("Key"):
+                        shifted ^= caps_lock
+                    if shifted != shift_held:
+                        transitions += 1
+                        shift_held = shifted
+                if shift_held:
+                    transitions += 1  # final ShiftLeft release
+                worst_shift_transitions = max(worst_shift_transitions, transitions)
+            event_count = 2 * len(text) + worst_shift_transitions
+            estimate = (
+                5.0
+                + event_count * _TYPE_TEXT_LAYOUT_EVENT_ESTIMATE_S
+                + len(text) * _TYPE_TEXT_LAYOUT_CHAR_HOLD_S
+                + len(text) * delay
+            )
+            typing_deadline = (
+                _MAX_TYPE_TEXT_OPERATION_TIMEOUT_S - _TYPE_TEXT_CLEANUP_ALLOWANCE_S
+            )
+            if estimate > typing_deadline:
+                raise GlkvmError(
+                    "typing request exceeds the operation time limit",
+                    category="validation",
+                )
+            return estimate
 
         # Estimate an upper bound before sending any HID input. The 5ms floor
         # accounts for kvmd processing even when per-key delay is zero.
@@ -469,6 +636,157 @@ class GlkvmClient:
             raise GlkvmError(
                 "typing request exceeds the operation time limit", category="validation"
             )
+        return estimated_total
+
+    async def _caps_lock_enabled(self) -> bool:
+        """Require the documented keyboard.leds.caps boolean before layout input."""
+        try:
+            response = await self.get_json("/api/hid")
+        except GlkvmError as exc:
+            if exc.status_code == 404:
+                raise GlkvmError(
+                    "keyboard CapsLock state is unavailable",
+                    category="validation",
+                    status_code=404,
+                ) from None
+            raise GlkvmError(
+                "keyboard state request failed",
+                category=exc.category,
+                status_code=exc.status_code,
+            ) from None
+        except TimeoutError, httpx.TimeoutException:
+            raise GlkvmError(
+                "keyboard state request failed", category="timeout"
+            ) from None
+        except httpx.TransportError:
+            raise GlkvmError(
+                "keyboard state request failed", category="network"
+            ) from None
+        except Exception:
+            raise GlkvmError(
+                "keyboard state request failed", category="internal"
+            ) from None
+        if not isinstance(response, dict) or response.get("ok") is not True:
+            raise GlkvmError(
+                "keyboard CapsLock state is unavailable", category="validation"
+            )
+        state = response.get("result")
+        keyboard = state.get("keyboard") if isinstance(state, dict) else None
+        leds = keyboard.get("leds") if isinstance(keyboard, dict) else None
+        caps = leds.get("caps") if isinstance(leds, dict) else None
+        if (
+            not isinstance(keyboard, dict)
+            or keyboard.get("online") is not True
+            or type(caps) is not bool
+        ):
+            raise GlkvmError(
+                "keyboard CapsLock state is unavailable", category="validation"
+            )
+        return caps
+
+    async def _type_text_layout(
+        self, text: str, delay: float, layout: str, caps_lock: bool, estimate: float
+    ) -> None:
+        table = _LAYOUTS[layout]
+        shift_attempted = False
+        input_started = False
+        failure: BaseException | None = None
+
+        async def release_shift() -> None:
+            nonlocal shift_attempted
+            if not shift_attempted:
+                return
+            cleanup_error: BaseException | None = None
+            cleanup_timed_out = False
+            with anyio.move_on_after(_KEY_RELEASE_TIMEOUT_S, shield=True) as cleanup:
+                try:
+                    await self.key_up("ShiftLeft")
+                except BaseException as exc:
+                    cleanup_error = exc
+            cleanup_timed_out = cleanup.cancel_called
+            # A release response may be ambiguous; do not issue a second POST.
+            shift_attempted = False
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            if cleanup_timed_out:
+                raise TimeoutError("Shift release request timed out")
+            if cleanup_error is not None:
+                raise cleanup_error
+
+        try:
+            # Leave bounded time for key_tap's in-flight release and our own
+            # Shift release if cancellation lands during a shifted character.
+            typing_deadline = (
+                _MAX_TYPE_TEXT_OPERATION_TIMEOUT_S - _TYPE_TEXT_CLEANUP_ALLOWANCE_S
+            )
+            with anyio.fail_after(min(typing_deadline, estimate)):
+                shift_held = False
+                for char in text:
+                    key_code, shifted = table[char]
+                    if key_code.startswith("Key"):
+                        shifted ^= caps_lock
+                    if shifted != shift_held:
+                        input_started = True
+                        if shifted:
+                            # Mark before awaiting: a failed response can still
+                            # mean kvmd received the press.
+                            shift_attempted = True
+                            await self.key_down("ShiftLeft")
+                        else:
+                            await release_shift()
+                        shift_held = shifted
+                    input_started = True
+                    await self.key_tap(key_code, hold_s=_TYPE_TEXT_LAYOUT_CHAR_HOLD_S)
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                if shift_held:
+                    await release_shift()
+        except BaseException as exc:
+            failure = exc
+
+        if shift_attempted:
+            try:
+                await release_shift()
+            except BaseException as cleanup_exc:
+                if failure is None:
+                    failure = cleanup_exc
+
+        if failure is not None:
+            if isinstance(failure, anyio.get_cancelled_exc_class()) or not isinstance(
+                failure, Exception
+            ):
+                raise failure
+            if input_started:
+                if isinstance(failure, InputOutcomeUnknown):
+                    raise failure
+                category = (
+                    failure.category
+                    if isinstance(failure, GlkvmError)
+                    else "timeout"
+                    if isinstance(failure, TimeoutError)
+                    else "internal"
+                )
+                raise InputOutcomeUnknown(category=category) from failure
+            raise failure
+
+    async def type_text(self, text: str, delay: float = 0.02) -> None:
+        """Type via the configured target layout or legacy Unicode printer."""
+        layout = configured_keyboard_layout()
+        estimate = self._validate_type_text(text, delay, layout)
+        if not text:
+            return
+        if layout is not None:
+            caps_lock = await self._caps_lock_enabled()
+            await self._type_text_layout(text, delay, layout, caps_lock, estimate)
+            self.last_input_ts = time.time()
+            return
+
+        effective_delay = max(delay, 0.005)
+        chunk_size = min(
+            900,
+            max(1, int((_MAX_OPERATION_TIMEOUT_S - 5.0) / (effective_delay * 2.5))),
+        )
+        chunks = [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
+        estimated_total = estimate
 
         # Fail on missing/invalid authentication before classifying a print
         # request as uncertain. Input requests themselves are never retried.

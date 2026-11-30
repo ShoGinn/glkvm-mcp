@@ -39,6 +39,8 @@ def _structured_content(result) -> dict:
 class FastMCPProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.original_client = server.client
+        self.layout_patch = patch.object(kvmd, "KEYBOARD_LAYOUT", "")
+        self.layout_patch.start()
         self.kvm = kvmd.GlkvmClient()
         self.kvm.login = AsyncMock(return_value="opaque-test-token")
 
@@ -57,6 +59,7 @@ class FastMCPProtocolTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         server.client = self.original_client
+        self.layout_patch.stop()
         server._tree_cache.clear()
         server._last_lines_snapshot.clear()
         if self.kvm._http is not None:
@@ -543,6 +546,52 @@ class FastMCPProtocolTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(result.is_error)
         type_text.assert_not_awaited()
+        key_tap.assert_not_awaited()
+
+    async def test_invalid_layout_is_rejected_before_prepare_even_for_empty_text(
+        self,
+    ) -> None:
+        prepare = AsyncMock()
+        type_text = AsyncMock()
+        key_tap = AsyncMock()
+        with (
+            patch.object(kvmd, "KEYBOARD_LAYOUT", "invalid"),
+            patch.object(server, "_prepare_action", new=prepare),
+            patch.object(self.kvm, "type_text", new=type_text),
+            patch.object(self.kvm, "key_tap", new=key_tap),
+        ):
+            async with Client(server.mcp) as protocol:
+                result = await protocol.call_tool(
+                    "type_text",
+                    {"text": "", "press_enter": True},
+                    raise_on_error=False,
+                )
+
+        structured = _structured_content(result)
+        self.assertTrue(result.is_error)
+        self.assertEqual(structured["status"], "rejected")
+        self.assertFalse(structured["typing_started"])
+        prepare.assert_not_awaited()
+        type_text.assert_not_awaited()
+        key_tap.assert_not_awaited()
+        self.kvm.login.assert_not_awaited()
+
+    async def test_empty_text_invalid_delay_rejects_before_login_or_enter(self) -> None:
+        key_tap = AsyncMock()
+        with patch.object(self.kvm, "key_tap", new=key_tap):
+            async with Client(server.mcp) as protocol:
+                result = await protocol.call_tool(
+                    "type_text",
+                    {"text": "", "delay_ms": 101, "press_enter": True},
+                    raise_on_error=False,
+                )
+
+        structured = _structured_content(result)
+        self.assertTrue(result.is_error)
+        self.assertEqual(structured["status"], "rejected")
+        self.assertFalse(structured["typing_started"])
+        self.assertEqual(structured["failure"]["category"], "validation")
+        self.kvm.login.assert_not_awaited()
         key_tap.assert_not_awaited()
 
     async def test_uncertain_typing_does_not_send_enter(self) -> None:

@@ -38,6 +38,7 @@ Upstream reports building and verifying against a GL.iNet RM10 running kvmd 4.82
 | `GLKVM_USER` | `admin` | Web UI user |
 | `GLKVM_PASSWORD` | unset | Web UI password, required |
 | `GLKVM_BASE` | `https://<GLKVM_HOST>` | Full base URL override |
+| `GLKVM_KEYBOARD_LAYOUT` | unset/empty | Optional `us` or `uk` target-layout typing; invalid values reject `type_text` calls |
 | `GLKVM_ALLOW_MSD` | unset | Set to `1`/`true`/`yes` to enable the `msd_*` tools |
 | `GLKVM_ARTIFACT_DIR` | `~/.local/share/glkvm-mcp/artifacts` | Private local directory for frames explicitly saved by `observe_screen` |
 
@@ -100,9 +101,23 @@ Input (coordinates are target-screen pixels):
   and `clicks=1..3`. Alternative OCR matches include their bounding boxes.
 - `key`, `key_combo`, `type_text` - keys are KeyboardEvent.code names, so
   `MetaLeft` opens the target's Start menu; `key` can repeat taps 1–50 times
-  (down/up actions allow only one); `type_text` sends arbitrary Unicode,
-  supports `echo_text=false` to omit the typed value from its result, and
-  optionally taps Enter with `press_enter=true` after typing completes.
+  (down/up actions allow only one); `type_text` sends arbitrary Unicode by
+  default, supports `echo_text=false` to omit the typed value from its result,
+  and optionally taps Enter with `press_enter=true` after typing completes.
+- Set `GLKVM_KEYBOARD_LAYOUT=us` or `uk` at server startup to opt into
+  target-layout keystrokes. This maps printable ASCII plus Tab and newline;
+  the UK PC/Windows-style table also maps `£` and `¬`. Unsupported text is
+  rejected before key input, with no printer fallback. The configured layout
+  must match the target OS layout. The mode reads the
+  `/api/hid` state `keyboard.online=true` and a boolean
+  `keyboard.leds.caps` before typing; unavailable or unknown state is rejected.
+  It does not change CapsLock. Leave the variable unset or empty to retain the
+  Unicode printer path; any other value rejects `type_text` calls without
+  failing server startup. The UK mapping is
+  not a claim about every British keyboard layout, including macOS layouts.
+  The online and LED values are kvmd's last reported state, not proof of a
+  freshly sampled physical keyboard state; a concurrent CapsLock change can
+  invalidate the shift plan.
 - `click_at`, `click_text`, `scroll`, `key`, `key_combo`, and `type_text` accept `inspect_after="lines"|"text"|"diff"|"tree"` or `return_screenshot=true` to include a fresh post-action observation in the same call. When a follow-up capture fails, the result says the input completed and should not be repeated without checking the target. Cropped screenshots include their full-screen pixel origin.
 - `drag` makes one bounded, cancellation-shielded release request after the
   press has succeeded or has an uncertain outcome, including when a later
@@ -134,15 +149,21 @@ refuses a permissive directory without changing its permissions.
 
 Capture and authentication failures from `observe_screen` and `refresh_auth`
 include a failure stage, category, and HTTP status when known. They omit
-exception text, response bodies, URLs, and credentials. Normal HTTP and login
-operations have a 30-second deadline and 5-second connect/pool timeouts; a slow
-`type_text` call is limited to 9,000 characters and a 300-second typing deadline
-after authentication; its total call is bounded by that deadline plus the
-30-second login deadline. Per-chunk requests are bounded to 120 seconds. Delay
-values are limited to 0–100 ms; oversized or over-budget requests are rejected
-before input starts. A timed-out `type_text` request returns `status="uncertain"` because
-kvmd may have received some or all of the input. Input requests are never
-automatically retried; inspect the target before trying again.
+exception text, response bodies, URLs, and credentials. Authentication and
+individual normal HTTP operations have 30-second deadlines and 5-second
+connect/pool timeouts. The default printer path allows a typing phase of up to
+300 seconds after authentication; individual print chunks are bounded to 120
+seconds. Delay values are limited to 0–100 ms, and oversized or over-budget
+requests are rejected before input starts. In explicit layout mode, preflight
+includes the number of per-key HTTP events and a bounded time estimate; the
+CapsLock state read is a separate preflight request. The text-and-cleanup phase
+is bounded to 300 seconds, with at most 290 seconds for typing and up to 10
+seconds for release cleanup. Optional Enter and post-action observation run as
+separate operations; no aggregate deadline covers authentication, state read,
+typing, Enter, and observation together. A timed-out `type_text` phase returns
+`status="uncertain"` because kvmd may have received some or all of the input.
+Input requests are never automatically retried; inspect the target before
+trying again.
 
 Python 3.14 is pinned in `.python-version` for local development. The package
 requires Python 3.14 or later. The current locked ONNX Runtime dependency has

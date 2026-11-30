@@ -6,6 +6,19 @@ Original authorship and history remain in Git. See [fork stewardship](docs/FORK.
 
 ## Unreleased
 
+### 2026-11-30 — opt-in target-layout typing
+
+- Add opt-in `GLKVM_KEYBOARD_LAYOUT=us|uk` typing based on the layout tables
+  inspected in upstream commit `39ab476`. With the setting unset or empty,
+  keep the existing Unicode printer path. In layout mode, prevalidate UTF-8,
+  representability, and per-key event/time budgets before input; unsupported
+  characters are rejected without printer fallback.
+- Read the documented keyboard online and CapsLock LED fields before typing;
+  account for CapsLock when planning letter shifts without toggling it. Coalesce
+  Shift runs and make one bounded, shielded release after an attempted press,
+  preserving cancellation and input uncertainty. UK PC/Windows mapping includes
+  `£` and `¬`; no hardware verification or upstream acceptance is claimed.
+
 ### 2026-11-30 — bounded input conveniences
 
 - Add strict 1..50 tap repetition for `key`; down/up actions accept only one.

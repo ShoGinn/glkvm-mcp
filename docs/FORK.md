@@ -33,6 +33,13 @@ match-box, and optional Enter-after-typing patterns present in the inspected
 upstream source at `39ab476`, while preserving strict fork-side bounds, Unicode
 typing, echo suppression, and uncertainty reporting. It does not claim upstream
 acceptance or hardware verification.
+The opt-in US/UK target-layout typing follow-up selectively adapts the
+`39ab476` layout tables, while retaining the default Unicode printer path and
+rejecting unsupported characters before input. The fork additionally requires
+known online/CapsLock state, accounts for CapsLock without toggling it, and
+coalesces Shift with bounded cleanup. The UK table follows the upstream
+PC/Windows mapping and is not universal across operating systems. These changes
+are not an upstream submission or hardware verification.
 The upstream baseline for the fork's original changes remains `5428b80`.
 
 Dependabot is configured for weekly uv dependency and GitHub Actions updates.

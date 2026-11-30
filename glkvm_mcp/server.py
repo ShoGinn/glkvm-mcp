@@ -28,7 +28,13 @@ from mcp.types import TextContent
 from PIL import Image as PILImage
 from pydantic import StrictBool, StrictInt
 
-from .kvmd import GlkvmClient, GlkvmError, InputOutcomeUnknown, safe_error_details
+from .kvmd import (
+    GlkvmClient,
+    GlkvmError,
+    InputOutcomeUnknown,
+    configured_keyboard_layout,
+    safe_error_details,
+)
 from .vision import (
     Engine,
     anchor_point,
@@ -1409,17 +1415,33 @@ async def type_text(
     region: list[int] | None = None,
     press_enter: StrictBool = False,
 ) -> Any:
-    """Type unicode text on the target via kvmd's keysym printer (server-side
-    layout translation). Click a text field first. Set echo_text=False to omit
-    the typed value from the result; tool arguments may still be logged, so this
-    is not a secret-safe input channel. Set press_enter=True to tap Enter after
-    typing has completed."""
+    """Type text via the Unicode printer or an explicitly configured layout.
+
+    Click a text field first. Set echo_text=False to omit the typed value from
+    the result; tool arguments may still be logged, so this is not a secret-safe
+    input channel. Set press_enter=True to tap Enter after typing has completed.
+    """
     if type(press_enter) is not bool:
         return _structured_error(
             {
                 "ok": False,
                 "status": "rejected",
                 "error": "press_enter must be a boolean",
+            }
+        )
+    try:
+        # Resolve startup configuration before any optional observation can
+        # authenticate or query the KVM. Invalid values must never reach input.
+        configured_keyboard_layout()
+    except GlkvmError as exc:
+        return _structured_error(
+            {
+                "ok": False,
+                "status": "rejected",
+                "typing_started": False,
+                "characters_requested": len(text),
+                "error": "typing request rejected before input",
+                "failure": safe_error_details(exc),
             }
         )
     try:
