@@ -6,6 +6,18 @@ Original authorship and history remain in Git. See [fork stewardship](docs/FORK.
 
 ## Unreleased
 
+### 2026-11-30 — bounded key-combo cleanup
+
+- Make `key_combo` attempt one reverse-order release for every attempted press,
+  including a press with an ambiguous result. Cleanup has one total bounded,
+  cancellation-shielded deadline and continues after individual release errors
+  while time remains. A failed or incomplete cleanup reports an uncertain
+  shortcut outcome and advises inspecting the target and keyboard before
+  retrying the full chord.
+- Reject empty or whitespace-containing key names before HID input; keep an empty
+  chord as a no-op. Preserve the existing key sequence, default hold, and
+  post-action observation behavior. No hardware verification is claimed.
+
 ### 2026-11-30 — native GLKVM keymap selection for typing
 
 - Add optional `GLKVM_KEYMAP` selection using kvmd's advertised keymap list and

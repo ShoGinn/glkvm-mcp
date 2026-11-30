@@ -589,6 +589,331 @@ class ClientReliabilityTests(unittest.IsolatedAsyncioTestCase):
 
         key_up.assert_awaited_once_with("KeyA")
 
+    async def test_key_combo_releases_in_reverse_order_after_success(self) -> None:
+        events: list[tuple[str, str]] = []
+
+        async def key_down(key: str) -> None:
+            events.append(("down", key))
+
+        async def key_up(key: str) -> None:
+            events.append(("up", key))
+
+        with (
+            patch.object(self.client, "key_down", new=key_down),
+            patch.object(self.client, "key_up", new=key_up),
+        ):
+            await self.client.key_combo(["ControlLeft", "ShiftLeft", "KeyR"])
+
+        self.assertEqual(
+            events,
+            [
+                ("down", "ControlLeft"),
+                ("down", "ShiftLeft"),
+                ("down", "KeyR"),
+                ("up", "KeyR"),
+                ("up", "ShiftLeft"),
+                ("up", "ControlLeft"),
+            ],
+        )
+
+    async def test_key_combo_releases_ambiguous_second_press_without_replay(
+        self,
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.requests.append(request)
+            if len(self.requests) == 2:
+                raise httpx.ReadTimeout("private timeout detail", request=request)
+            return httpx.Response(200, json={"ok": True}, request=request)
+
+        self.use_transport(handler)
+        with self.assertRaises(InputOutcomeUnknown) as caught:
+            await self.client.key_combo(["ControlLeft", "KeyE"], hold_s=0)
+
+        self.assertEqual(caught.exception.category, "timeout")
+        self.assertEqual(
+            [
+                (request.url.params["key"], request.url.params["state"])
+                for request in self.requests
+            ],
+            [
+                ("ControlLeft", "1"),
+                ("KeyE", "1"),
+                ("KeyE", "0"),
+                ("ControlLeft", "0"),
+            ],
+        )
+
+    async def test_key_combo_release_failure_does_not_skip_other_releases(self) -> None:
+        events: list[tuple[str, str]] = []
+
+        async def key_down(key: str) -> None:
+            events.append(("down", key))
+
+        async def key_up(key: str) -> None:
+            events.append(("up", key))
+            if key == "KeyE":
+                raise GlkvmError("release failed", category="network")
+
+        with (
+            patch.object(self.client, "key_down", new=key_down),
+            patch.object(self.client, "key_up", new=key_up),
+        ):
+            with self.assertRaises(InputOutcomeUnknown) as caught:
+                await self.client.key_combo(["ControlLeft", "KeyE"], hold_s=0)
+
+        self.assertEqual(caught.exception.category, "network")
+        self.assertEqual(
+            events,
+            [
+                ("down", "ControlLeft"),
+                ("down", "KeyE"),
+                ("up", "KeyE"),
+                ("up", "ControlLeft"),
+            ],
+        )
+
+    async def test_key_combo_propagates_cleanup_control_flow_signal(self) -> None:
+        cleanup_signal = KeyboardInterrupt("cleanup interrupted")
+        events: list[tuple[str, str]] = []
+
+        async def key_down(key: str) -> None:
+            events.append(("down", key))
+
+        async def key_up(key: str) -> None:
+            events.append(("up", key))
+            if key == "KeyE":
+                raise cleanup_signal
+
+        with (
+            patch.object(self.client, "key_down", new=key_down),
+            patch.object(self.client, "key_up", new=key_up),
+        ):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                await self.client.key_combo(["ControlLeft", "KeyE"], hold_s=0)
+
+        self.assertIs(caught.exception, cleanup_signal)
+        self.assertEqual(
+            events,
+            [
+                ("down", "ControlLeft"),
+                ("down", "KeyE"),
+                ("up", "KeyE"),
+                ("up", "ControlLeft"),
+            ],
+        )
+
+    async def test_key_combo_cleanup_signal_outranks_earlier_release_error(
+        self,
+    ) -> None:
+        cleanup_signal = SystemExit("cleanup control flow")
+        events: list[tuple[str, str]] = []
+
+        async def key_down(key: str) -> None:
+            events.append(("down", key))
+
+        async def key_up(key: str) -> None:
+            events.append(("up", key))
+            if key == "KeyE":
+                raise OSError("ordinary release error")
+            if key == "ShiftLeft":
+                raise cleanup_signal
+
+        with (
+            patch.object(self.client, "key_down", new=key_down),
+            patch.object(self.client, "key_up", new=key_up),
+        ):
+            with self.assertRaises(SystemExit) as caught:
+                await self.client.key_combo(
+                    ["ControlLeft", "ShiftLeft", "KeyE"], hold_s=0
+                )
+
+        self.assertIs(caught.exception, cleanup_signal)
+        self.assertEqual(
+            events,
+            [
+                ("down", "ControlLeft"),
+                ("down", "ShiftLeft"),
+                ("down", "KeyE"),
+                ("up", "KeyE"),
+                ("up", "ShiftLeft"),
+                ("up", "ControlLeft"),
+            ],
+        )
+
+    async def test_key_combo_cleanup_signal_outranks_later_timeout(self) -> None:
+        cleanup_signal = GeneratorExit("cleanup control flow")
+        events: list[tuple[str, str]] = []
+
+        async def key_down(key: str) -> None:
+            events.append(("down", key))
+
+        async def key_up(key: str) -> None:
+            events.append(("up", key))
+            if key == "KeyE":
+                raise cleanup_signal
+            if key == "ShiftLeft":
+                await anyio.sleep_forever()
+
+        with (
+            patch.object(self.client, "key_down", new=key_down),
+            patch.object(self.client, "key_up", new=key_up),
+            patch.object(kvmd, "_KEY_RELEASE_TIMEOUT_S", 0.03),
+        ):
+            with self.assertRaises(GeneratorExit) as caught:
+                await self.client.key_combo(
+                    ["ControlLeft", "ShiftLeft", "KeyE"], hold_s=0
+                )
+
+        self.assertIs(caught.exception, cleanup_signal)
+        self.assertEqual(
+            events,
+            [
+                ("down", "ControlLeft"),
+                ("down", "ShiftLeft"),
+                ("down", "KeyE"),
+                ("up", "KeyE"),
+                ("up", "ShiftLeft"),
+            ],
+        )
+
+    async def test_key_combo_rejects_malformed_names_before_hid(self) -> None:
+        key_down = AsyncMock()
+        key_up = AsyncMock()
+        with (
+            patch.object(self.client, "key_down", new=key_down),
+            patch.object(self.client, "key_up", new=key_up),
+        ):
+            with self.assertRaises(GlkvmError) as caught:
+                await self.client.key_combo(["ControlLeft", "Key R"])
+
+        self.assertEqual(caught.exception.category, "validation")
+        key_down.assert_not_awaited()
+        key_up.assert_not_awaited()
+
+    async def test_key_combo_propagates_cancellation_after_press_cleanup(self) -> None:
+        events: list[tuple[str, str]] = []
+
+        async def key_down(key: str) -> None:
+            events.append(("down", key))
+            if key == "KeyE":
+                scope.cancel()
+                await anyio.sleep(0)
+
+        async def key_up(key: str) -> None:
+            events.append(("up", key))
+
+        with anyio.CancelScope() as scope:
+            with (
+                patch.object(self.client, "key_down", new=key_down),
+                patch.object(self.client, "key_up", new=key_up),
+            ):
+                await self.client.key_combo(["ControlLeft", "KeyE"], hold_s=0)
+
+        self.assertTrue(scope.cancel_called)
+        self.assertEqual(
+            events,
+            [
+                ("down", "ControlLeft"),
+                ("down", "KeyE"),
+                ("up", "KeyE"),
+                ("up", "ControlLeft"),
+            ],
+        )
+
+    async def test_key_combo_propagates_cancellation_arriving_during_cleanup(
+        self,
+    ) -> None:
+        events: list[tuple[str, str]] = []
+
+        async def key_down(key: str) -> None:
+            events.append(("down", key))
+
+        async def key_up(key: str) -> None:
+            events.append(("up", key))
+            if key == "KeyE":
+                scope.cancel()
+            await anyio.sleep(0)
+
+        with anyio.CancelScope() as scope:
+            with (
+                patch.object(self.client, "key_down", new=key_down),
+                patch.object(self.client, "key_up", new=key_up),
+            ):
+                await self.client.key_combo(["ControlLeft", "KeyE"], hold_s=0)
+
+        self.assertTrue(scope.cancel_called)
+        self.assertEqual(
+            events,
+            [
+                ("down", "ControlLeft"),
+                ("down", "KeyE"),
+                ("up", "KeyE"),
+                ("up", "ControlLeft"),
+            ],
+        )
+
+    async def test_key_combo_preserves_press_failure_over_cleanup_signal_and_cancel(
+        self,
+    ) -> None:
+        press_error = GlkvmError("press failed", category="network")
+        events: list[tuple[str, str]] = []
+
+        async def key_down(key: str) -> None:
+            events.append(("down", key))
+            if key == "KeyE":
+                raise press_error
+
+        async def key_up(key: str) -> None:
+            events.append(("up", key))
+            if key == "KeyE":
+                scope.cancel()
+                raise SystemExit("cleanup control flow")
+
+        observed: InputOutcomeUnknown | None = None
+        with anyio.CancelScope() as scope:
+            with (
+                patch.object(self.client, "key_down", new=key_down),
+                patch.object(self.client, "key_up", new=key_up),
+            ):
+                try:
+                    await self.client.key_combo(["ControlLeft", "KeyE"], hold_s=0)
+                except InputOutcomeUnknown as exc:
+                    observed = exc
+
+        self.assertTrue(scope.cancel_called)
+        self.assertIsNotNone(observed)
+        self.assertEqual(observed.category, "network")
+        self.assertEqual(
+            events,
+            [
+                ("down", "ControlLeft"),
+                ("down", "KeyE"),
+                ("up", "KeyE"),
+                ("up", "ControlLeft"),
+            ],
+        )
+
+    async def test_key_combo_cleanup_uses_one_finite_deadline(self) -> None:
+        async def slow_release(_key: str) -> None:
+            await anyio.sleep(0.01)
+            raise GlkvmError("release unavailable", category="network")
+
+        key_up = AsyncMock(side_effect=slow_release)
+        started = anyio.current_time()
+        with (
+            patch.object(self.client, "key_down", new=AsyncMock()),
+            patch.object(self.client, "key_up", new=key_up),
+            patch.object(kvmd, "_KEY_RELEASE_TIMEOUT_S", 0.02),
+        ):
+            with self.assertRaises(InputOutcomeUnknown) as caught:
+                await self.client.key_combo(
+                    ["ControlLeft", "ShiftLeft", "KeyE"], hold_s=0
+                )
+
+        self.assertEqual(caught.exception.category, "timeout")
+        self.assertLess(anyio.current_time() - started, 0.15)
+        self.assertLess(key_up.await_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()
