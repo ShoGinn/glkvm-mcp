@@ -6,18 +6,18 @@ Original authorship and history remain in Git. See [fork stewardship](docs/FORK.
 
 ## Unreleased
 
-### 2026-11-30 — opt-in target-layout typing
+### 2026-11-30 — native GLKVM keymap selection for typing
 
-- Add opt-in `GLKVM_KEYBOARD_LAYOUT=us|uk` typing based on the layout tables
-  inspected in upstream commit `39ab476`. With the setting unset or empty,
-  keep the existing Unicode printer path. In layout mode, prevalidate UTF-8,
-  representability, and per-key event/time budgets before input; unsupported
-  characters are rejected without printer fallback.
-- Read the documented keyboard online and CapsLock LED fields before typing;
-  account for CapsLock when planning letter shifts without toggling it. Coalesce
-  Shift runs and make one bounded, shielded release after an attempted press,
-  preserving cancellation and input uncertainty. UK PC/Windows mapping includes
-  `£` and `¬`; no hardware verification or upstream acceptance is claimed.
+- Add optional `GLKVM_KEYMAP` selection using kvmd's advertised keymap list and
+  native `/api/hid/print` keymap parameter. Unset or empty preserves the device
+  default. Before input, require the configured name to be advertised and the
+  keyboard to be online with reported CapsLock off; failed or unavailable
+  preflight rejects without fallback. The native API is documented in
+  [GLKVM's HID API](https://github.com/gl-inet/glkvm/blob/main/kvmd/apps/kvmd/api/hid.py#L165-L194).
+- Forward UTF-8 text to kvmd without local layout tables or key-event planning.
+  kvmd may normalize or drop unsupported characters; the MCP does not verify
+  rendered text or guarantee arbitrary Unicode. No hardware verification or
+  upstream acceptance is claimed.
 
 ### 2026-11-30 — bounded input conveniences
 

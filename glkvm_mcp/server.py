@@ -32,7 +32,6 @@ from .kvmd import (
     GlkvmClient,
     GlkvmError,
     InputOutcomeUnknown,
-    configured_keyboard_layout,
     safe_error_details,
 )
 from .vision import (
@@ -1415,7 +1414,7 @@ async def type_text(
     region: list[int] | None = None,
     press_enter: StrictBool = False,
 ) -> Any:
-    """Type text via the Unicode printer or an explicitly configured layout.
+    """Type text through kvmd's Unicode printer with an optional native keymap.
 
     Click a text field first. Set echo_text=False to omit the typed value from
     the result; tool arguments may still be logged, so this is not a secret-safe
@@ -1427,21 +1426,6 @@ async def type_text(
                 "ok": False,
                 "status": "rejected",
                 "error": "press_enter must be a boolean",
-            }
-        )
-    try:
-        # Resolve startup configuration before any optional observation can
-        # authenticate or query the KVM. Invalid values must never reach input.
-        configured_keyboard_layout()
-    except GlkvmError as exc:
-        return _structured_error(
-            {
-                "ok": False,
-                "status": "rejected",
-                "typing_started": False,
-                "characters_requested": len(text),
-                "error": "typing request rejected before input",
-                "failure": safe_error_details(exc),
             }
         )
     try:

@@ -39,8 +39,8 @@ def _structured_content(result) -> dict:
 class FastMCPProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.original_client = server.client
-        self.layout_patch = patch.object(kvmd, "KEYBOARD_LAYOUT", "")
-        self.layout_patch.start()
+        self.keymap_patch = patch.object(kvmd, "KEYMAP", "")
+        self.keymap_patch.start()
         self.kvm = kvmd.GlkvmClient()
         self.kvm.login = AsyncMock(return_value="opaque-test-token")
 
@@ -59,7 +59,7 @@ class FastMCPProtocolTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         server.client = self.original_client
-        self.layout_patch.stop()
+        self.keymap_patch.stop()
         server._tree_cache.clear()
         server._last_lines_snapshot.clear()
         if self.kvm._http is not None:
@@ -548,16 +548,28 @@ class FastMCPProtocolTests(unittest.IsolatedAsyncioTestCase):
         type_text.assert_not_awaited()
         key_tap.assert_not_awaited()
 
-    async def test_invalid_layout_is_rejected_before_prepare_even_for_empty_text(
+    async def test_invalid_native_keymap_rejects_empty_text_before_optional_enter(
         self,
     ) -> None:
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(
+                200,
+                json={"ok": True, "result": {"keymaps": {"available": ["en-us"]}}},
+                request=request,
+            )
+
+        await self.kvm._http.aclose()
+        self.kvm._http = httpx.AsyncClient(
+            base_url="https://kvm.invalid", transport=httpx.MockTransport(handler)
+        )
         prepare = AsyncMock()
-        type_text = AsyncMock()
         key_tap = AsyncMock()
         with (
-            patch.object(kvmd, "KEYBOARD_LAYOUT", "invalid"),
+            patch.object(kvmd, "KEYMAP", "en-gb"),
             patch.object(server, "_prepare_action", new=prepare),
-            patch.object(self.kvm, "type_text", new=type_text),
             patch.object(self.kvm, "key_tap", new=key_tap),
         ):
             async with Client(server.mcp) as protocol:
@@ -571,10 +583,10 @@ class FastMCPProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.is_error)
         self.assertEqual(structured["status"], "rejected")
         self.assertFalse(structured["typing_started"])
-        prepare.assert_not_awaited()
-        type_text.assert_not_awaited()
+        self.assertEqual(structured["failure"]["category"], "validation")
+        prepare.assert_awaited_once()
         key_tap.assert_not_awaited()
-        self.kvm.login.assert_not_awaited()
+        self.assertEqual([r.url.path for r in requests], ["/api/hid/keymaps"])
 
     async def test_empty_text_invalid_delay_rejects_before_login_or_enter(self) -> None:
         key_tap = AsyncMock()

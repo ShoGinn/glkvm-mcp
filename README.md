@@ -38,7 +38,7 @@ Upstream reports building and verifying against a GL.iNet RM10 running kvmd 4.82
 | `GLKVM_USER` | `admin` | Web UI user |
 | `GLKVM_PASSWORD` | unset | Web UI password, required |
 | `GLKVM_BASE` | `https://<GLKVM_HOST>` | Full base URL override |
-| `GLKVM_KEYBOARD_LAYOUT` | unset/empty | Optional `us` or `uk` target-layout typing; invalid values reject `type_text` calls |
+| `GLKVM_KEYMAP` | unset/empty | Optional native GLKVM keymap name (for example, `en-us`); empty uses the device default |
 | `GLKVM_ALLOW_MSD` | unset | Set to `1`/`true`/`yes` to enable the `msd_*` tools |
 | `GLKVM_ARTIFACT_DIR` | `~/.local/share/glkvm-mcp/artifacts` | Private local directory for frames explicitly saved by `observe_screen` |
 
@@ -101,23 +101,23 @@ Input (coordinates are target-screen pixels):
   and `clicks=1..3`. Alternative OCR matches include their bounding boxes.
 - `key`, `key_combo`, `type_text` - keys are KeyboardEvent.code names, so
   `MetaLeft` opens the target's Start menu; `key` can repeat taps 1–50 times
-  (down/up actions allow only one); `type_text` sends arbitrary Unicode by
-  default, supports `echo_text=false` to omit the typed value from its result,
-  and optionally taps Enter with `press_enter=true` after typing completes.
-- Set `GLKVM_KEYBOARD_LAYOUT=us` or `uk` at server startup to opt into
-  target-layout keystrokes. This maps printable ASCII plus Tab and newline;
-  the UK PC/Windows-style table also maps `£` and `¬`. Unsupported text is
-  rejected before key input, with no printer fallback. The configured layout
-  must match the target OS layout. The mode reads the
-  `/api/hid` state `keyboard.online=true` and a boolean
-  `keyboard.leds.caps` before typing; unavailable or unknown state is rejected.
-  It does not change CapsLock. Leave the variable unset or empty to retain the
-  Unicode printer path; any other value rejects `type_text` calls without
-  failing server startup. The UK mapping is
-  not a claim about every British keyboard layout, including macOS layouts.
-  The online and LED values are kvmd's last reported state, not proof of a
-  freshly sampled physical keyboard state; a concurrent CapsLock change can
-  invalidate the shift plan.
+  (down/up actions allow only one); `type_text` forwards UTF-8 text to kvmd's
+  printer by default, supports `echo_text=false` to omit the typed value from
+  its result, and optionally taps Enter with `press_enter=true` after typing
+  completes.
+- Set `GLKVM_KEYMAP` to a native keymap name advertised by the device, such as
+  `en-us` or `en-gb`, to pass it to kvmd's text printer on every chunk. The
+  configured name is checked against `/api/hid/keymaps` before input. With the
+  variable unset or empty, the printer uses the device default. When a keymap
+  is configured, an unsupported name, failed capability lookup, offline
+  keyboard, unknown CapsLock state, or reported CapsLock-on state rejects the
+  request before input; there is no silent fallback. The configured keymap
+  must match the target OS layout; the MCP does not detect that layout. kvmd
+  owns key translation and modifier sequencing. This MCP does not verify what
+  appeared on screen. Its printer may normalize or
+  drop unsupported characters and does not guarantee arbitrary Unicode
+  rendering. Keyboard state is kvmd's last reported state and may not reflect
+  a concurrent physical change.
 - `click_at`, `click_text`, `scroll`, `key`, `key_combo`, and `type_text` accept `inspect_after="lines"|"text"|"diff"|"tree"` or `return_screenshot=true` to include a fresh post-action observation in the same call. When a follow-up capture fails, the result says the input completed and should not be repeated without checking the target. Cropped screenshots include their full-screen pixel origin.
 - `drag` makes one bounded, cancellation-shielded release request after the
   press has succeeded or has an uncertain outcome, including when a later
@@ -151,19 +151,17 @@ Capture and authentication failures from `observe_screen` and `refresh_auth`
 include a failure stage, category, and HTTP status when known. They omit
 exception text, response bodies, URLs, and credentials. Authentication and
 individual normal HTTP operations have 30-second deadlines and 5-second
-connect/pool timeouts. The default printer path allows a typing phase of up to
-300 seconds after authentication; individual print chunks are bounded to 120
-seconds. Delay values are limited to 0–100 ms, and oversized or over-budget
-requests are rejected before input starts. In explicit layout mode, preflight
-includes the number of per-key HTTP events and a bounded time estimate; the
-CapsLock state read is a separate preflight request. The text-and-cleanup phase
-is bounded to 300 seconds, with at most 290 seconds for typing and up to 10
-seconds for release cleanup. Optional Enter and post-action observation run as
-separate operations; no aggregate deadline covers authentication, state read,
-typing, Enter, and observation together. A timed-out `type_text` phase returns
-`status="uncertain"` because kvmd may have received some or all of the input.
-Input requests are never automatically retried; inspect the target before
-trying again.
+connect/pool timeouts. Typing is limited to 9,000 characters and allows up to
+300 seconds after preflight and authentication; individual print chunks are
+bounded to 120 seconds. Delay
+values are limited to 0–100 ms, and oversized or over-budget requests are
+rejected before input starts. Explicit keymap selection adds read-only
+capability and keyboard-state preflight requests. Optional Enter and post-action
+observation run as separate operations; no aggregate deadline covers preflight,
+authentication, typing, Enter, and observation together. A timed-out `type_text`
+request returns `status="uncertain"` because kvmd may have received some or all
+of the input. Input requests are never automatically retried; inspect the
+target before trying again.
 
 Python 3.14 is pinned in `.python-version` for local development. The package
 requires Python 3.14 or later. The current locked ONNX Runtime dependency has

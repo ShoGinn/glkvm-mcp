@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import unittest
 from unittest.mock import AsyncMock, call, patch
 
@@ -13,8 +12,8 @@ from glkvm_mcp.kvmd import GlkvmClient, GlkvmError, InputOutcomeUnknown
 
 class ClientReliabilityTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        self.layout_patch = patch.object(kvmd, "KEYBOARD_LAYOUT", "")
-        self.layout_patch.start()
+        self.keymap_patch = patch.object(kvmd, "KEYMAP", "")
+        self.keymap_patch.start()
         self.client = GlkvmClient()
         self.client.login = AsyncMock(return_value="opaque-token")
         self.requests: list[httpx.Request] = []
@@ -22,7 +21,7 @@ class ClientReliabilityTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         if self.client._http is not None:
             await self.client._http.aclose()
-        self.layout_patch.stop()
+        self.keymap_patch.stop()
 
     def use_transport(self, handler) -> None:
         self.client._http = httpx.AsyncClient(
@@ -186,418 +185,265 @@ class ClientReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.client.login.assert_not_awaited()
         self.assertEqual(self.requests, [])
 
-    async def _capture_layout_events(
-        self, text: str, layout: str, caps_lock: bool
-    ) -> list[tuple[str, str]]:
-        events: list[tuple[str, str]] = []
-
-        async def key_down(key: str) -> None:
-            events.append(("down", key))
-
-        async def key_up(key: str) -> None:
-            events.append(("up", key))
-
-        async def key_tap(key: str, hold_s: float = 0.03) -> None:
-            events.append(("tap", key))
-
-        with (
-            patch.object(kvmd, "KEYBOARD_LAYOUT", layout),
-            patch.object(
-                self.client,
-                "get_json",
-                new=AsyncMock(
-                    return_value={
-                        "ok": True,
-                        "result": {
-                            "keyboard": {
-                                "online": True,
-                                "leds": {"caps": caps_lock},
-                            }
-                        },
-                    }
-                ),
-            ),
-            patch.object(self.client, "key_down", new=key_down),
-            patch.object(self.client, "key_up", new=key_up),
-            patch.object(self.client, "key_tap", new=key_tap),
-        ):
-            await self.client.type_text(text, delay=0)
-        return events
-
-    async def test_layout_mode_maps_us_uk_punctuation_and_coalesces_shift(self) -> None:
-        us_events = await self._capture_layout_events('"@~', "us", False)
-        self.assertEqual(
-            us_events,
-            [
-                ("down", "ShiftLeft"),
-                ("tap", "Quote"),
-                ("tap", "Digit2"),
-                ("tap", "Backquote"),
-                ("up", "ShiftLeft"),
-            ],
-        )
-
-        uk_events = await self._capture_layout_events('"@£¬', "uk", False)
-        self.assertEqual(
-            uk_events,
-            [
-                ("down", "ShiftLeft"),
-                ("tap", "Digit2"),
-                ("tap", "Quote"),
-                ("tap", "Digit3"),
-                ("tap", "Backquote"),
-                ("up", "ShiftLeft"),
-            ],
-        )
-
-    async def test_layout_mode_accepts_printable_ascii_tab_and_newline(self) -> None:
-        text = "".join(chr(code) for code in range(32, 127)) + "\t\n"
-        for layout in ("us", "uk"):
-            with self.subTest(layout=layout):
-                events = await self._capture_layout_events(text, layout, False)
-                self.assertEqual(sum(kind == "tap" for kind, _key in events), len(text))
-
-    async def test_layout_mode_accounts_for_caps_lock_without_toggling_it(self) -> None:
-        caps_off = await self._capture_layout_events("aA", "us", False)
-        self.assertEqual(
-            caps_off,
-            [
-                ("tap", "KeyA"),
-                ("down", "ShiftLeft"),
-                ("tap", "KeyA"),
-                ("up", "ShiftLeft"),
-            ],
-        )
-        caps_on = await self._capture_layout_events("aA", "us", True)
-        self.assertEqual(
-            caps_on,
-            [
-                ("down", "ShiftLeft"),
-                ("tap", "KeyA"),
-                ("up", "ShiftLeft"),
-                ("tap", "KeyA"),
-            ],
-        )
-
-    async def test_layout_preflight_rejects_invalid_config_empty_text_and_unicode(
-        self,
-    ) -> None:
-        with patch.object(kvmd, "KEYBOARD_LAYOUT", "invalid"):
-            with self.assertRaises(GlkvmError) as caught:
-                await self.client.type_text("", delay=0)
-            self.assertEqual(caught.exception.category, "validation")
-
-        for invalid_text in ("a☺", "a\ud800"):
-            with self.subTest(text=repr(invalid_text)):
-                with patch.object(kvmd, "KEYBOARD_LAYOUT", "us"):
-                    with self.assertRaises(GlkvmError) as caught:
-                        await self.client.type_text(invalid_text, delay=0)
-                self.assertEqual(caught.exception.category, "validation")
-
-        with patch.object(kvmd, "KEYBOARD_LAYOUT", "us"):
-            with self.assertRaises(GlkvmError) as caught:
-                await self.client.type_text("a" * 9_000, delay=0)
-        self.assertEqual(caught.exception.category, "validation")
-        with patch.object(kvmd, "KEYBOARD_LAYOUT", "us"):
-            with self.assertRaises(GlkvmError) as caught:
-                await self.client.type_text("a" * 3_000, delay=0)
-        self.assertEqual(caught.exception.category, "validation")
-        self.client.login.assert_not_awaited()
-        self.assertEqual(self.requests, [])
-
-    async def test_layout_mode_requires_boolean_caps_state_before_key_events(
-        self,
-    ) -> None:
+    async def test_native_keymap_is_selected_on_every_bounded_print_chunk(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             self.requests.append(request)
-            return httpx.Response(
-                200,
-                json={
-                    "ok": True,
-                    "result": {
-                        "keyboard": {
-                            "online": True,
-                            "leds": {"caps": "false"},
-                        }
+            if request.url.path == "/api/hid/keymaps":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "result": {"keymaps": {"available": ["en-us", "en-gb"]}},
                     },
-                },
-                request=request,
-            )
-
-        self.use_transport(handler)
-        with patch.object(kvmd, "KEYBOARD_LAYOUT", "us"):
-            with self.assertRaises(GlkvmError) as caught:
-                await self.client.type_text("a", delay=0)
-
-        self.assertEqual(caught.exception.category, "validation")
-        self.assertEqual([r.url.path for r in self.requests], ["/api/hid"])
-
-        for keyboard in (
-            {"online": False, "leds": {"caps": False}},
-            {"online": True, "leds": {}},
-        ):
-            with self.subTest(keyboard=keyboard):
-                key_down = AsyncMock()
-                with (
-                    patch.object(kvmd, "KEYBOARD_LAYOUT", "us"),
-                    patch.object(
-                        self.client,
-                        "get_json",
-                        new=AsyncMock(
-                            return_value={"ok": True, "result": {"keyboard": keyboard}}
-                        ),
-                    ),
-                    patch.object(self.client, "key_down", new=key_down),
-                ):
-                    with self.assertRaises(GlkvmError) as malformed:
-                        await self.client.type_text("a", delay=0)
-                self.assertEqual(malformed.exception.category, "validation")
-                key_down.assert_not_awaited()
-
-    async def test_layout_caps_read_preserves_sanitized_auth_category_and_status(
-        self,
-    ) -> None:
-        def handler(request: httpx.Request) -> httpx.Response:
-            self.requests.append(request)
-            return httpx.Response(401, text="private response body", request=request)
-
-        self.use_transport(handler)
-        with patch.object(kvmd, "KEYBOARD_LAYOUT", "us"):
-            with self.assertRaises(GlkvmError) as caught:
-                await self.client.type_text("a", delay=0)
-
-        self.assertEqual(caught.exception.category, "authentication")
-        self.assertEqual(caught.exception.status_code, 401)
-        self.assertNotIn("private response body", str(caught.exception))
-        # Idempotent GETs may refresh once after a stale-auth response.
-        self.assertEqual(
-            [request.url.path for request in self.requests], ["/api/hid", "/api/hid"]
-        )
-
-    async def test_missing_hid_state_is_rejected_with_status_before_key_input(
-        self,
-    ) -> None:
-        def handler(request: httpx.Request) -> httpx.Response:
-            self.requests.append(request)
-            return httpx.Response(404, text="private response body", request=request)
-
-        self.use_transport(handler)
-        with patch.object(kvmd, "KEYBOARD_LAYOUT", "us"):
-            with self.assertRaises(GlkvmError) as caught:
-                await self.client.type_text("a", delay=0)
-
-        self.assertEqual(caught.exception.category, "validation")
-        self.assertEqual(caught.exception.status_code, 404)
-        self.assertNotIn("private response body", str(caught.exception))
-        self.assertEqual(len(self.requests), 1)
-
-    async def test_layout_mode_wraps_mid_input_failure_and_releases_shift_once(
-        self,
-    ) -> None:
-        key_down = AsyncMock()
-        key_up = AsyncMock(side_effect=OSError("private release failure"))
-        key_tap = AsyncMock(
-            side_effect=GlkvmError("private input failure", category="network")
-        )
-        with (
-            patch.object(kvmd, "KEYBOARD_LAYOUT", "us"),
-            patch.object(
-                self.client,
-                "get_json",
-                new=AsyncMock(
-                    return_value={
-                        "ok": True,
-                        "result": {
-                            "keyboard": {"online": True, "leds": {"caps": False}}
-                        },
-                    }
-                ),
-            ),
-            patch.object(self.client, "key_down", new=key_down),
-            patch.object(self.client, "key_up", new=key_up),
-            patch.object(self.client, "key_tap", new=key_tap),
-        ):
-            with self.assertRaises(InputOutcomeUnknown) as caught:
-                await self.client.type_text("A", delay=0)
-
-        self.assertEqual(caught.exception.category, "network")
-        key_down.assert_awaited_once_with("ShiftLeft")
-        key_tap.assert_awaited_once_with(
-            "KeyA", hold_s=kvmd._TYPE_TEXT_LAYOUT_CHAR_HOLD_S
-        )
-        key_up.assert_awaited_once_with("ShiftLeft")
-
-    async def test_layout_mode_releases_ambiguous_shift_press_and_preserves_cancellation(
-        self,
-    ) -> None:
-        key_down = AsyncMock(side_effect=GlkvmError("ambiguous Shift press"))
-        key_up = AsyncMock()
-        key_tap = AsyncMock()
-        with (
-            patch.object(kvmd, "KEYBOARD_LAYOUT", "us"),
-            patch.object(
-                self.client,
-                "get_json",
-                new=AsyncMock(
-                    return_value={
-                        "ok": True,
-                        "result": {
-                            "keyboard": {"online": True, "leds": {"caps": False}}
-                        },
-                    }
-                ),
-            ),
-            patch.object(self.client, "key_down", new=key_down),
-            patch.object(self.client, "key_up", new=key_up),
-            patch.object(self.client, "key_tap", new=key_tap),
-        ):
-            with self.assertRaises(InputOutcomeUnknown):
-                await self.client.type_text("A", delay=0)
-
-        key_down.assert_awaited_once_with("ShiftLeft")
-        key_up.assert_awaited_once_with("ShiftLeft")
-        key_tap.assert_not_awaited()
-
-        key_down = AsyncMock()
-        key_up = AsyncMock()
-        key_tap = AsyncMock(side_effect=asyncio.CancelledError())
-        with (
-            patch.object(kvmd, "KEYBOARD_LAYOUT", "us"),
-            patch.object(
-                self.client,
-                "get_json",
-                new=AsyncMock(
-                    return_value={
-                        "ok": True,
-                        "result": {
-                            "keyboard": {"online": True, "leds": {"caps": False}}
-                        },
-                    }
-                ),
-            ),
-            patch.object(self.client, "key_down", new=key_down),
-            patch.object(self.client, "key_up", new=key_up),
-            patch.object(self.client, "key_tap", new=key_tap),
-        ):
-            with self.assertRaises(asyncio.CancelledError):
-                await self.client.type_text("A", delay=0)
-        key_up.assert_awaited_once_with("ShiftLeft")
-
-    async def test_layout_cleanup_propagates_cancellation_and_keeps_prior_failure(
-        self,
-    ) -> None:
-        for input_failure in (
-            None,
-            GlkvmError("private key failure", category="network"),
-        ):
-            with self.subTest(input_failure=input_failure is not None):
-                events: list[str] = []
-                event_log = events
-                key_failure = input_failure
-                scope_ref: list[anyio.CancelScope] = []
-
-                async def key_down(_key: str, _events=event_log) -> None:
-                    _events.append("shift-down")
-
-                async def key_tap(
-                    _key: str,
-                    hold_s: float = 0.03,
-                    _events=event_log,
-                    _failure=key_failure,
-                ) -> None:
-                    if _failure is not None:
-                        _events.append("key-failed")
-                        raise _failure
-                    _events.append("key-tapped")
-
-                async def key_up(
-                    _key: str, _events=event_log, _scope_ref=scope_ref
-                ) -> None:
-                    _events.append("shift-release-started")
-                    _scope_ref[0].cancel()
-                    await anyio.sleep(0)
-                    _events.append("shift-release-finished")
-
-                with (
-                    patch.object(kvmd, "KEYBOARD_LAYOUT", "us"),
-                    patch.object(
-                        self.client,
-                        "get_json",
-                        new=AsyncMock(
-                            return_value={
-                                "ok": True,
-                                "result": {
-                                    "keyboard": {
-                                        "online": True,
-                                        "leds": {"caps": False},
-                                    }
-                                },
-                            }
-                        ),
-                    ),
-                    patch.object(self.client, "key_down", new=key_down),
-                    patch.object(self.client, "key_up", new=key_up),
-                    patch.object(self.client, "key_tap", new=key_tap),
-                ):
-                    with anyio.CancelScope() as scope:
-                        scope_ref.append(scope)
-                        if input_failure is None:
-                            with self.assertRaises(asyncio.CancelledError):
-                                await self.client.type_text("A", delay=0)
-                        else:
-                            with self.assertRaises(InputOutcomeUnknown) as caught:
-                                await self.client.type_text("A", delay=0)
-                            self.assertEqual(caught.exception.category, "network")
-                            self.assertIs(caught.exception.__cause__, input_failure)
-
-                self.assertTrue(scope.cancel_called)
-                self.assertEqual(
-                    events[-2:],
-                    ["shift-release-started", "shift-release-finished"],
+                    request=request,
                 )
-
-    async def test_layout_cleanup_propagates_non_exception_baseexception(self) -> None:
-        class AbortSignal(BaseException):
-            pass
-
-        abort = AbortSignal()
-        key_up = AsyncMock()
-        with (
-            patch.object(kvmd, "KEYBOARD_LAYOUT", "us"),
-            patch.object(
-                self.client,
-                "get_json",
-                new=AsyncMock(
-                    return_value={
+            if request.url.path == "/api/hid":
+                return httpx.Response(
+                    200,
+                    json={
                         "ok": True,
                         "result": {
                             "keyboard": {"online": True, "leds": {"caps": False}}
                         },
-                    }
-                ),
-            ),
-            patch.object(self.client, "key_down", new=AsyncMock()),
-            patch.object(self.client, "key_up", new=key_up),
-            patch.object(self.client, "key_tap", new=AsyncMock(side_effect=abort)),
-        ):
-            with self.assertRaises(AbortSignal) as caught:
-                await self.client.type_text("A", delay=0)
+                    },
+                    request=request,
+                )
+            return httpx.Response(200, json={"ok": True}, request=request)
 
-        self.assertIs(caught.exception, abort)
-        key_up.assert_awaited_once_with("ShiftLeft")
+        self.use_transport(handler)
+        with patch.object(kvmd, "KEYMAP", "en-gb"):
+            await self.client.type_text("é" * 1_000, delay=0)
 
-    async def test_legacy_printer_remains_default_when_layout_is_empty(self) -> None:
+        keymap_reads = [r for r in self.requests if r.url.path == "/api/hid/keymaps"]
+        state_reads = [r for r in self.requests if r.url.path == "/api/hid"]
+        prints = [r for r in self.requests if r.url.path == "/api/hid/print"]
+        self.assertEqual(len(keymap_reads), 1)
+        self.assertEqual(len(state_reads), 1)
+        self.assertEqual(len(prints), 2)
+        self.assertEqual([r.url.params["keymap"] for r in prints], ["en-gb", "en-gb"])
+        self.assertEqual([r.url.params["delay"] for r in prints], ["0", "0"])
+        self.assertEqual(
+            [r.content for r in prints], [("é" * 900).encode(), ("é" * 100).encode()]
+        )
+
+    async def test_unset_keymap_uses_default_printer_without_keymap_parameter(
+        self,
+    ) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             self.requests.append(request)
             return httpx.Response(200, json={"ok": True}, request=request)
 
         self.use_transport(handler)
-        with patch.object(kvmd, "KEYBOARD_LAYOUT", ""):
+        with patch.object(kvmd, "KEYMAP", ""):
             await self.client.type_text("hé£", delay=0)
 
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(self.requests[0].url.path, "/api/hid/print")
+        self.assertNotIn("keymap", self.requests[0].url.params)
         self.assertEqual(self.requests[0].content, "hé£".encode())
+
+    async def test_unsupported_or_malformed_native_keymap_is_rejected_before_input(
+        self,
+    ) -> None:
+        responses = (
+            {"ok": True, "result": {"keymaps": {"available": ["en-us"]}}},
+            {"ok": True, "result": {"keymaps": {"available": "en-gb"}}},
+            {"ok": True, "result": {"keymaps": {"available": ["en-us", 3]}}},
+            {"ok": True, "result": {}},
+        )
+        for payload in responses:
+            with self.subTest(payload=payload):
+                self.requests.clear()
+                if self.client._http is not None:
+                    await self.client._http.aclose()
+
+                def handler(request: httpx.Request, body=payload) -> httpx.Response:
+                    self.requests.append(request)
+                    return httpx.Response(200, json=body, request=request)
+
+                self.use_transport(handler)
+                with (
+                    patch.object(kvmd, "KEYMAP", "en-gb"),
+                    self.assertRaises(GlkvmError) as caught,
+                ):
+                    await self.client.type_text("hello", delay=0)
+
+                self.assertEqual(caught.exception.category, "validation")
+                self.assertEqual(
+                    [r.url.path for r in self.requests], ["/api/hid/keymaps"]
+                )
+
+    async def test_native_keymap_preflight_errors_are_sanitized(self) -> None:
+        for response in (
+            httpx.Response(401, text="private auth body"),
+            httpx.Response(200, text="private non-json body"),
+        ):
+            with self.subTest(status=response.status_code):
+                self.requests.clear()
+                if self.client._http is not None:
+                    await self.client._http.aclose()
+
+                def handler(request: httpx.Request, result=response) -> httpx.Response:
+                    self.requests.append(request)
+                    return httpx.Response(
+                        result.status_code,
+                        text=result.text,
+                        request=request,
+                    )
+
+                self.use_transport(handler)
+                with (
+                    patch.object(kvmd, "KEYMAP", "en-gb"),
+                    self.assertRaises(GlkvmError) as caught,
+                ):
+                    await self.client.type_text("hello", delay=0)
+
+                expected_category = (
+                    "authentication" if response.status_code == 401 else "internal"
+                )
+                self.assertEqual(caught.exception.category, expected_category)
+                self.assertNotIn("private", str(caught.exception))
+                self.assertTrue(all(r.method == "GET" for r in self.requests))
+                self.assertFalse(
+                    any(r.url.path == "/api/hid/print" for r in self.requests)
+                )
+
+    async def test_native_keymap_requires_online_keyboard_and_caps_lock_off(
+        self,
+    ) -> None:
+        states = (
+            {"online": False, "leds": {"caps": False}},
+            {"online": True, "leds": {"caps": True}},
+            {"online": True, "leds": {"caps": "false"}},
+            {"online": True, "leds": {}},
+        )
+        for keyboard in states:
+            with self.subTest(keyboard=keyboard):
+                self.requests.clear()
+                if self.client._http is not None:
+                    await self.client._http.aclose()
+
+                def handler(request: httpx.Request, value=keyboard) -> httpx.Response:
+                    self.requests.append(request)
+                    if request.url.path == "/api/hid/keymaps":
+                        return httpx.Response(
+                            200,
+                            json={
+                                "ok": True,
+                                "result": {"keymaps": {"available": ["en-gb"]}},
+                            },
+                            request=request,
+                        )
+                    return httpx.Response(
+                        200,
+                        json={"ok": True, "result": {"keyboard": value}},
+                        request=request,
+                    )
+
+                self.use_transport(handler)
+                with (
+                    patch.object(kvmd, "KEYMAP", "en-gb"),
+                    self.assertRaises(GlkvmError) as caught,
+                ):
+                    await self.client.type_text("hé£🙂", delay=0)
+
+                self.assertEqual(caught.exception.category, "validation")
+                self.assertEqual(
+                    [r.url.path for r in self.requests],
+                    ["/api/hid/keymaps", "/api/hid"],
+                )
+
+    async def test_missing_or_malformed_keyboard_state_is_rejected(self) -> None:
+        for response in (
+            httpx.Response(404, text="private missing-state body"),
+            httpx.Response(200, text="private non-json state body"),
+        ):
+            with self.subTest(status=response.status_code):
+                self.requests.clear()
+                if self.client._http is not None:
+                    await self.client._http.aclose()
+
+                def handler(
+                    request: httpx.Request, state_response=response
+                ) -> httpx.Response:
+                    self.requests.append(request)
+                    if request.url.path == "/api/hid/keymaps":
+                        return httpx.Response(
+                            200,
+                            json={
+                                "ok": True,
+                                "result": {"keymaps": {"available": ["en-gb"]}},
+                            },
+                            request=request,
+                        )
+                    return httpx.Response(
+                        state_response.status_code,
+                        text=state_response.text,
+                        request=request,
+                    )
+
+                self.use_transport(handler)
+                with (
+                    patch.object(kvmd, "KEYMAP", "en-gb"),
+                    self.assertRaises(GlkvmError) as caught,
+                ):
+                    await self.client.type_text("hello", delay=0)
+
+                self.assertEqual(caught.exception.category, "validation")
+                self.assertNotIn("private", str(caught.exception))
+                self.assertEqual(
+                    [r.url.path for r in self.requests],
+                    ["/api/hid/keymaps", "/api/hid"],
+                )
+
+    async def test_native_printer_timeout_after_partial_chunk_is_not_retried(
+        self,
+    ) -> None:
+        print_count = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal print_count
+            self.requests.append(request)
+            if request.url.path == "/api/hid/keymaps":
+                return httpx.Response(
+                    200,
+                    json={"ok": True, "result": {"keymaps": {"available": ["en-gb"]}}},
+                    request=request,
+                )
+            if request.url.path == "/api/hid":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "result": {
+                            "keyboard": {"online": True, "leds": {"caps": False}}
+                        },
+                    },
+                    request=request,
+                )
+            print_count += 1
+            if print_count == 2:
+                raise httpx.ReadTimeout("private print timeout", request=request)
+            return httpx.Response(200, json={"ok": True}, request=request)
+
+        self.use_transport(handler)
+        with patch.object(kvmd, "KEYMAP", "en-gb"):
+            with self.assertRaises(InputOutcomeUnknown) as caught:
+                await self.client.type_text("x" * 1_000, delay=0)
+
+        self.assertEqual(caught.exception.category, "timeout")
+        self.assertEqual(print_count, 2)
+        self.assertEqual(
+            [r.url.path for r in self.requests],
+            ["/api/hid/keymaps", "/api/hid", "/api/hid/print", "/api/hid/print"],
+        )
+        self.assertTrue(
+            all(
+                r.url.params.get("keymap") == "en-gb"
+                for r in self.requests
+                if r.url.path == "/api/hid/print"
+            )
+        )
 
     async def test_mouse_click_requires_both_coordinates_before_sending_input(
         self,
