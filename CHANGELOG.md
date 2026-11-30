@@ -6,6 +6,17 @@ Original authorship and history remain in Git. See [fork stewardship](docs/FORK.
 
 ## Unreleased
 
+### 2026-11-30 — protocol and runtime CI coverage
+
+- Exercise tool schemas and JSON/image responses through FastMCP's in-memory
+  client, with sentinel HTTP transport and mocked KVM/OCR behavior.
+- Add an offline blank-frame OCR smoke test for the bundled models and native
+  dependencies.
+- Require Python 3.14 or later and run the offline unittests on Ubuntu
+  with Python 3.14; keep lint/type checks on Ubuntu Python 3.14 behind the
+  existing `checks` status gate. The current lock has no Python 3.15 ONNX Runtime
+  wheel.
+
 ### 2026-11-30 — upstream inspection and calibration improvements
 
 - Selectively adapt OCR modes, region cropping with full-screen coordinates,

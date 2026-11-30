@@ -8,7 +8,12 @@ existing pull requests first and keep each contribution focused.
 
 ## Development
 
-Use uv and the pinned Python 3.14 runtime. From the checkout:
+Use uv and Python 3.14 or later. The locked ONNX Runtime dependency has no
+Python 3.15 wheel, so CI explicitly selects Python 3.14. Lint, type checks,
+and the offline unittest suite run on Ubuntu. The test job checks its
+selected interpreter despite the repository's local
+`.python-version` pin. From the checkout, the default local interpreter remains
+3.14:
 
 ```sh
 uv sync --locked
@@ -18,8 +23,12 @@ uv run --frozen ty check glkvm_mcp
 uv run --frozen python -m unittest discover -s tests -v
 ```
 
-These are the checks in `.github/workflows/checks.yml`. Tests use mocks and
-local temporary files; they do not require device credentials or send HID input.
+These are the checks in `.github/workflows/checks.yml`. FastMCP in-memory client
+tests exercise tool registration, schemas, and protocol responses while KVM and
+OCR calls are mocked. An HTTP sentinel fails any unmocked request. The separate
+OCR runtime smoke test runs the bundled models on a deterministic blank frame;
+it needs no device, credentials, downloads, or network access. Tests use local
+temporary files and do not send HID input.
 When deliberately updating dependencies, use uv to regenerate `uv.lock`, review
 the dependency diff, and rerun checks. Do not hand-edit the lockfile.
 
