@@ -12,6 +12,8 @@ from glkvm_mcp.kvmd import GlkvmClient, GlkvmError, InputOutcomeUnknown
 
 class ClientReliabilityTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        self.keymap_patch = patch.object(kvmd, "KEYMAP", "")
+        self.keymap_patch.start()
         self.client = GlkvmClient()
         self.client.login = AsyncMock(return_value="opaque-token")
         self.requests: list[httpx.Request] = []
@@ -19,6 +21,7 @@ class ClientReliabilityTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         if self.client._http is not None:
             await self.client._http.aclose()
+        self.keymap_patch.stop()
 
     def use_transport(self, handler) -> None:
         self.client._http = httpx.AsyncClient(
@@ -181,6 +184,266 @@ class ClientReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("\ud800", str(caught.exception))
         self.client.login.assert_not_awaited()
         self.assertEqual(self.requests, [])
+
+    async def test_native_keymap_is_selected_on_every_bounded_print_chunk(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.requests.append(request)
+            if request.url.path == "/api/hid/keymaps":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "result": {"keymaps": {"available": ["en-us", "en-gb"]}},
+                    },
+                    request=request,
+                )
+            if request.url.path == "/api/hid":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "result": {
+                            "keyboard": {"online": True, "leds": {"caps": False}}
+                        },
+                    },
+                    request=request,
+                )
+            return httpx.Response(200, json={"ok": True}, request=request)
+
+        self.use_transport(handler)
+        with patch.object(kvmd, "KEYMAP", "en-gb"):
+            await self.client.type_text("é" * 1_000, delay=0)
+
+        keymap_reads = [r for r in self.requests if r.url.path == "/api/hid/keymaps"]
+        state_reads = [r for r in self.requests if r.url.path == "/api/hid"]
+        prints = [r for r in self.requests if r.url.path == "/api/hid/print"]
+        self.assertEqual(len(keymap_reads), 1)
+        self.assertEqual(len(state_reads), 1)
+        self.assertEqual(len(prints), 2)
+        self.assertEqual([r.url.params["keymap"] for r in prints], ["en-gb", "en-gb"])
+        self.assertEqual([r.url.params["delay"] for r in prints], ["0", "0"])
+        self.assertEqual(
+            [r.content for r in prints], [("é" * 900).encode(), ("é" * 100).encode()]
+        )
+
+    async def test_unset_keymap_uses_default_printer_without_keymap_parameter(
+        self,
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.requests.append(request)
+            return httpx.Response(200, json={"ok": True}, request=request)
+
+        self.use_transport(handler)
+        with patch.object(kvmd, "KEYMAP", ""):
+            await self.client.type_text("hé£", delay=0)
+
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.requests[0].url.path, "/api/hid/print")
+        self.assertNotIn("keymap", self.requests[0].url.params)
+        self.assertEqual(self.requests[0].content, "hé£".encode())
+
+    async def test_unsupported_or_malformed_native_keymap_is_rejected_before_input(
+        self,
+    ) -> None:
+        responses = (
+            {"ok": True, "result": {"keymaps": {"available": ["en-us"]}}},
+            {"ok": True, "result": {"keymaps": {"available": "en-gb"}}},
+            {"ok": True, "result": {"keymaps": {"available": ["en-us", 3]}}},
+            {"ok": True, "result": {}},
+        )
+        for payload in responses:
+            with self.subTest(payload=payload):
+                self.requests.clear()
+                if self.client._http is not None:
+                    await self.client._http.aclose()
+
+                def handler(request: httpx.Request, body=payload) -> httpx.Response:
+                    self.requests.append(request)
+                    return httpx.Response(200, json=body, request=request)
+
+                self.use_transport(handler)
+                with (
+                    patch.object(kvmd, "KEYMAP", "en-gb"),
+                    self.assertRaises(GlkvmError) as caught,
+                ):
+                    await self.client.type_text("hello", delay=0)
+
+                self.assertEqual(caught.exception.category, "validation")
+                self.assertEqual(
+                    [r.url.path for r in self.requests], ["/api/hid/keymaps"]
+                )
+
+    async def test_native_keymap_preflight_errors_are_sanitized(self) -> None:
+        for response in (
+            httpx.Response(401, text="private auth body"),
+            httpx.Response(200, text="private non-json body"),
+        ):
+            with self.subTest(status=response.status_code):
+                self.requests.clear()
+                if self.client._http is not None:
+                    await self.client._http.aclose()
+
+                def handler(request: httpx.Request, result=response) -> httpx.Response:
+                    self.requests.append(request)
+                    return httpx.Response(
+                        result.status_code,
+                        text=result.text,
+                        request=request,
+                    )
+
+                self.use_transport(handler)
+                with (
+                    patch.object(kvmd, "KEYMAP", "en-gb"),
+                    self.assertRaises(GlkvmError) as caught,
+                ):
+                    await self.client.type_text("hello", delay=0)
+
+                expected_category = (
+                    "authentication" if response.status_code == 401 else "internal"
+                )
+                self.assertEqual(caught.exception.category, expected_category)
+                self.assertNotIn("private", str(caught.exception))
+                self.assertTrue(all(r.method == "GET" for r in self.requests))
+                self.assertFalse(
+                    any(r.url.path == "/api/hid/print" for r in self.requests)
+                )
+
+    async def test_native_keymap_requires_online_keyboard_and_caps_lock_off(
+        self,
+    ) -> None:
+        states = (
+            {"online": False, "leds": {"caps": False}},
+            {"online": True, "leds": {"caps": True}},
+            {"online": True, "leds": {"caps": "false"}},
+            {"online": True, "leds": {}},
+        )
+        for keyboard in states:
+            with self.subTest(keyboard=keyboard):
+                self.requests.clear()
+                if self.client._http is not None:
+                    await self.client._http.aclose()
+
+                def handler(request: httpx.Request, value=keyboard) -> httpx.Response:
+                    self.requests.append(request)
+                    if request.url.path == "/api/hid/keymaps":
+                        return httpx.Response(
+                            200,
+                            json={
+                                "ok": True,
+                                "result": {"keymaps": {"available": ["en-gb"]}},
+                            },
+                            request=request,
+                        )
+                    return httpx.Response(
+                        200,
+                        json={"ok": True, "result": {"keyboard": value}},
+                        request=request,
+                    )
+
+                self.use_transport(handler)
+                with (
+                    patch.object(kvmd, "KEYMAP", "en-gb"),
+                    self.assertRaises(GlkvmError) as caught,
+                ):
+                    await self.client.type_text("hé£🙂", delay=0)
+
+                self.assertEqual(caught.exception.category, "validation")
+                self.assertEqual(
+                    [r.url.path for r in self.requests],
+                    ["/api/hid/keymaps", "/api/hid"],
+                )
+
+    async def test_missing_or_malformed_keyboard_state_is_rejected(self) -> None:
+        for response in (
+            httpx.Response(404, text="private missing-state body"),
+            httpx.Response(200, text="private non-json state body"),
+        ):
+            with self.subTest(status=response.status_code):
+                self.requests.clear()
+                if self.client._http is not None:
+                    await self.client._http.aclose()
+
+                def handler(
+                    request: httpx.Request, state_response=response
+                ) -> httpx.Response:
+                    self.requests.append(request)
+                    if request.url.path == "/api/hid/keymaps":
+                        return httpx.Response(
+                            200,
+                            json={
+                                "ok": True,
+                                "result": {"keymaps": {"available": ["en-gb"]}},
+                            },
+                            request=request,
+                        )
+                    return httpx.Response(
+                        state_response.status_code,
+                        text=state_response.text,
+                        request=request,
+                    )
+
+                self.use_transport(handler)
+                with (
+                    patch.object(kvmd, "KEYMAP", "en-gb"),
+                    self.assertRaises(GlkvmError) as caught,
+                ):
+                    await self.client.type_text("hello", delay=0)
+
+                self.assertEqual(caught.exception.category, "validation")
+                self.assertNotIn("private", str(caught.exception))
+                self.assertEqual(
+                    [r.url.path for r in self.requests],
+                    ["/api/hid/keymaps", "/api/hid"],
+                )
+
+    async def test_native_printer_timeout_after_partial_chunk_is_not_retried(
+        self,
+    ) -> None:
+        print_count = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal print_count
+            self.requests.append(request)
+            if request.url.path == "/api/hid/keymaps":
+                return httpx.Response(
+                    200,
+                    json={"ok": True, "result": {"keymaps": {"available": ["en-gb"]}}},
+                    request=request,
+                )
+            if request.url.path == "/api/hid":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "result": {
+                            "keyboard": {"online": True, "leds": {"caps": False}}
+                        },
+                    },
+                    request=request,
+                )
+            print_count += 1
+            if print_count == 2:
+                raise httpx.ReadTimeout("private print timeout", request=request)
+            return httpx.Response(200, json={"ok": True}, request=request)
+
+        self.use_transport(handler)
+        with patch.object(kvmd, "KEYMAP", "en-gb"):
+            with self.assertRaises(InputOutcomeUnknown) as caught:
+                await self.client.type_text("x" * 1_000, delay=0)
+
+        self.assertEqual(caught.exception.category, "timeout")
+        self.assertEqual(print_count, 2)
+        self.assertEqual(
+            [r.url.path for r in self.requests],
+            ["/api/hid/keymaps", "/api/hid", "/api/hid/print", "/api/hid/print"],
+        )
+        self.assertTrue(
+            all(
+                r.url.params.get("keymap") == "en-gb"
+                for r in self.requests
+                if r.url.path == "/api/hid/print"
+            )
+        )
 
     async def test_mouse_click_requires_both_coordinates_before_sending_input(
         self,

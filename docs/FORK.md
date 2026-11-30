@@ -26,13 +26,24 @@ read-only video status, and JSON request bodies. This follow-up also adapts the
 1,920-pixel screenshot default and screen metadata from `39ab476` while
 preserving the fork's image-plus-JSON response and bounded text-only
 `observe_screen` contract. These commits are not merged as complete upstream
-changes: automatic EDID actions, jiggler controls, alternate keyboard-layout
-typing, and scrollback reading remain outside this integration.
+changes: automatic EDID actions, jiggler controls, hand-maintained alternate
+keyboard-layout translation, and scrollback reading remain outside this
+integration.
 This follow-up also adapts the key-repeat, repeated `click_text`, alternative
 match-box, and optional Enter-after-typing patterns present in the inspected
 upstream source at `39ab476`, while preserving strict fork-side bounds, Unicode
 typing, echo suppression, and uncertainty reporting. It does not claim upstream
 acceptance or hardware verification.
+The optional `GLKVM_KEYMAP` path uses GLKVM's native keyboard API: it checks the
+configured name against `GET /api/hid/keymaps` and passes it as the `keymap`
+parameter to `POST /api/hid/print`. Before typing, it also requires the
+reported keyboard to be online with CapsLock off. kvmd owns character mapping
+and modifier sequencing; this MCP forwards UTF-8 and does not verify rendered
+text or guarantee arbitrary Unicode. The online and LED fields are the last
+reported state, with no freshness guarantee. See the
+[GLKVM HID API source](https://github.com/gl-inet/glkvm/blob/main/kvmd/apps/kvmd/api/hid.py#L165-L194).
+This is a selective API adaptation, not an upstream submission or hardware
+verification.
 The upstream baseline for the fork's original changes remains `5428b80`.
 
 Dependabot is configured for weekly uv dependency and GitHub Actions updates.

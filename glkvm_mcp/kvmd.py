@@ -7,7 +7,7 @@
 #            POST /api/hid/events/send_mouse_button?button=left      no state -> press+release
 #            POST /api/hid/events/send_mouse_wheel?delta_x=&delta_y= int8, -y scrolls down
 #   keyboard POST /api/hid/events/send_key?key=KeyA&state=1|0        KeyboardEvent.code names
-#            POST /api/hid/print                                     body=utf-8 text, server-side keysym typing
+#            POST /api/hid/print                                     body=utf-8 text, optional native keymap
 #            POST /api/hid/events/send_shortcut?keys=MetaLeft,KeyE   press-all, release-reverse
 #   video    GET  /streamer/snapshot                                 live JPEG of target display
 #   state    GET  /api/hid, GET /api/hid/inactivity
@@ -47,6 +47,7 @@ _MAX_TYPE_TEXT_CHARS = 9_000
 _MAX_TYPE_TEXT_OPERATION_TIMEOUT_S = 300.0
 _MAX_TYPE_TEXT_DELAY_S = 0.1
 _KEY_RELEASE_TIMEOUT_S = 5.0
+KEYMAP = os.environ.get("GLKVM_KEYMAP", "")
 
 
 def detect_horizontal_pillarbox(img: PILImage.Image) -> tuple[int, int]:
@@ -439,22 +440,21 @@ class GlkvmClient:
             await self.key_up(k)
             await asyncio.sleep(0.02)
 
-    async def type_text(self, text: str, delay: float = 0.02) -> None:
-        """Unicode typing via kvmd's server-side keysym printer."""
-        if not text:
-            return
+    def _validate_type_text(self, text: str, delay: float) -> tuple[float, list[str]]:
+        if not 0.0 <= delay <= _MAX_TYPE_TEXT_DELAY_S:
+            raise GlkvmError("typing delay is out of range", category="validation")
         if len(text) > _MAX_TYPE_TEXT_CHARS:
             raise GlkvmError(
                 "typing request exceeds the character limit", category="validation"
             )
-        if not 0.0 <= delay <= _MAX_TYPE_TEXT_DELAY_S:
-            raise GlkvmError("typing delay is out of range", category="validation")
         try:
             text.encode("utf-8")
         except UnicodeEncodeError:
             raise GlkvmError(
                 "typing request contains invalid Unicode", category="validation"
             ) from None
+        if not text:
+            return 0.0, []
 
         # Estimate an upper bound before sending any HID input. The 5ms floor
         # accounts for kvmd processing even when per-key delay is zero.
@@ -469,25 +469,106 @@ class GlkvmClient:
             raise GlkvmError(
                 "typing request exceeds the operation time limit", category="validation"
             )
+        return estimated_total, chunks
 
+    async def _validate_native_keymap(self) -> None:
+        """Require the configured native keymap to be advertised by kvmd."""
+        try:
+            response = await self.get_json("/api/hid/keymaps")
+        except GlkvmError as exc:
+            raise GlkvmError(
+                "keyboard keymap lookup failed",
+                category=exc.category,
+                status_code=exc.status_code,
+            ) from None
+        except Exception:
+            raise GlkvmError(
+                "keyboard keymap lookup failed", category="internal"
+            ) from None
+
+        state = response.get("result") if isinstance(response, dict) else None
+        keymaps = state.get("keymaps") if isinstance(state, dict) else None
+        available = keymaps.get("available") if isinstance(keymaps, dict) else None
+        if (
+            not isinstance(response, dict)
+            or response.get("ok") is not True
+            or not isinstance(available, list)
+            or not all(isinstance(name, str) for name in available)
+            or KEYMAP not in available
+        ):
+            raise GlkvmError(
+                "configured keyboard keymap is unavailable", category="validation"
+            )
+
+    async def _require_keyboard_ready(self) -> None:
+        """Require an online keyboard and a reported CapsLock-off state."""
+        try:
+            response = await self.get_json("/api/hid")
+        except GlkvmError as exc:
+            category = "validation" if exc.status_code == 404 else exc.category
+            raise GlkvmError(
+                "keyboard state request failed",
+                category=category,
+                status_code=exc.status_code,
+            ) from None
+        except ValueError:
+            raise GlkvmError(
+                "keyboard state is unavailable or malformed", category="validation"
+            ) from None
+        except Exception:
+            raise GlkvmError(
+                "keyboard state request failed", category="internal"
+            ) from None
+
+        state = response.get("result") if isinstance(response, dict) else None
+        keyboard = state.get("keyboard") if isinstance(state, dict) else None
+        leds = keyboard.get("leds") if isinstance(keyboard, dict) else None
+        caps = leds.get("caps") if isinstance(leds, dict) else None
+        if (
+            not isinstance(response, dict)
+            or response.get("ok") is not True
+            or not isinstance(keyboard, dict)
+            or keyboard.get("online") is not True
+            or type(caps) is not bool
+            or caps
+        ):
+            raise GlkvmError(
+                "keyboard must be online with CapsLock off for configured keymap typing",
+                category="validation",
+            )
+
+    async def type_text(self, text: str, delay: float = 0.02) -> None:
+        """Type UTF-8 text through kvmd's printer and optional native keymap."""
+        estimated_total, chunks = self._validate_type_text(text, delay)
+        keymap = KEYMAP or None
+        if keymap is not None:
+            await self._validate_native_keymap()
+            await self._require_keyboard_ready()
+        if not text:
+            return
+
+        effective_delay = max(delay, 0.005)
         # Fail on missing/invalid authentication before classifying a print
         # request as uncertain. Input requests themselves are never retried.
         await self.login()
         try:
             async with asyncio.timeout(estimated_total):
-                for c in chunks:
+                for chunk in chunks:
                     timeout_s = min(
                         _MAX_OPERATION_TIMEOUT_S,
                         max(
                             _DEFAULT_OPERATION_TIMEOUT_S,
-                            5.0 + len(c) * effective_delay * 2.5,
+                            5.0 + len(chunk) * effective_delay * 2.5,
                         ),
                     )
+                    query = {"delay": delay}
+                    if keymap is not None:
+                        query["keymap"] = keymap
                     try:
                         await self.post_ok(
                             "/api/hid/print",
-                            query={"delay": delay},
-                            raw_content=c.encode("utf-8"),
+                            query=query,
+                            raw_content=chunk.encode("utf-8"),
                             timeout_s=timeout_s,
                         )
                     except GlkvmError as exc:

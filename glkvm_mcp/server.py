@@ -28,7 +28,12 @@ from mcp.types import TextContent
 from PIL import Image as PILImage
 from pydantic import StrictBool, StrictInt
 
-from .kvmd import GlkvmClient, GlkvmError, InputOutcomeUnknown, safe_error_details
+from .kvmd import (
+    GlkvmClient,
+    GlkvmError,
+    InputOutcomeUnknown,
+    safe_error_details,
+)
 from .vision import (
     Engine,
     anchor_point,
@@ -1409,11 +1414,12 @@ async def type_text(
     region: list[int] | None = None,
     press_enter: StrictBool = False,
 ) -> Any:
-    """Type unicode text on the target via kvmd's keysym printer (server-side
-    layout translation). Click a text field first. Set echo_text=False to omit
-    the typed value from the result; tool arguments may still be logged, so this
-    is not a secret-safe input channel. Set press_enter=True to tap Enter after
-    typing has completed."""
+    """Type text through kvmd's Unicode printer with an optional native keymap.
+
+    Click a text field first. Set echo_text=False to omit the typed value from
+    the result; tool arguments may still be logged, so this is not a secret-safe
+    input channel. Set press_enter=True to tap Enter after typing has completed.
+    """
     if type(press_enter) is not bool:
         return _structured_error(
             {
