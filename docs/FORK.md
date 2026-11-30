@@ -19,6 +19,21 @@ pull requests; explain the reproducible problem and offer a minimal patch with
 validation. Record any upstream issue or pull request in the changelog once it
 actually exists. A local patch is not an upstream submission or acceptance.
 
+This fork selectively adapted observation and geometry work from upstream
+commits `39ab476` and `ca11a6f` on 2026-11-30. The imported behavior includes
+regional/compact OCR, post-action observations, screen-derived active bounds,
+read-only video status, and JSON request bodies. These commits are not merged as
+complete upstream changes: automatic EDID actions, jiggler controls, alternate
+keyboard-layout typing, and scrollback reading remain outside this integration.
+The upstream baseline for the fork's original changes remains `5428b80`.
+
+Dependabot is configured for weekly uv dependency and GitHub Actions updates.
+On this GitHub fork, the configuration takes effect only after merge to the
+default branch and enabling version updates in repository settings. It groups
+minor and patch updates, opens at most five pull requests per ecosystem, and
+does not auto-merge. This updates dependencies only; it is not source
+synchronization from upstream.
+
 ## Updating from upstream
 
 Remote names are local conventions. This checkout currently uses `origin` for
