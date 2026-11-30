@@ -47,6 +47,10 @@ _MAX_TYPE_TEXT_CHARS = 9_000
 _MAX_TYPE_TEXT_OPERATION_TIMEOUT_S = 300.0
 _MAX_TYPE_TEXT_DELAY_S = 0.1
 _KEY_RELEASE_TIMEOUT_S = 5.0
+# GLKVM's slow printer uses 30 ms per event. Budget up to ten events per
+# character for modifier transitions and two-key dead-key compositions.
+_PRINT_EVENT_DELAY_FLOOR_S = 0.03
+_PRINT_EVENTS_PER_CHAR_BUDGET = 10
 KEYMAP = os.environ.get("GLKVM_KEYMAP", "")
 
 
@@ -514,7 +518,9 @@ class GlkvmClient:
             category = safe_error_details(cleanup_error)["category"]
             raise InputOutcomeUnknown(category=category) from cleanup_error
 
-    def _validate_type_text(self, text: str, delay: float) -> tuple[float, list[str]]:
+    def _validate_type_text(
+        self, text: str, delay: float
+    ) -> tuple[float, list[str], float]:
         if not 0.0 <= delay <= _MAX_TYPE_TEXT_DELAY_S:
             raise GlkvmError("typing delay is out of range", category="validation")
         if len(text) > _MAX_TYPE_TEXT_CHARS:
@@ -528,22 +534,24 @@ class GlkvmClient:
                 "typing request contains invalid Unicode", category="validation"
             ) from None
         if not text:
-            return 0.0, []
+            return 0.0, [], 0.0
 
-        # Estimate an upper bound before sending any HID input. The 5ms floor
-        # accounts for kvmd processing even when per-key delay is zero.
-        effective_delay = max(delay, 0.005)
+        # Keep paced chunks inside the request deadline. The per-chunk overhead
+        # also allows for final modifier releases and transport latency.
+        char_budget = (
+            max(delay, _PRINT_EVENT_DELAY_FLOOR_S) * _PRINT_EVENTS_PER_CHAR_BUDGET
+        )
         chunk_size = min(
             900,
-            max(1, int((_MAX_OPERATION_TIMEOUT_S - 5.0) / (effective_delay * 2.5))),
+            max(1, int((_MAX_OPERATION_TIMEOUT_S - 5.0) / char_budget)),
         )
         chunks = [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
-        estimated_total = 15.0 + len(text) * effective_delay * 2.5 + len(chunks) * 5.0
+        estimated_total = 15.0 + len(text) * char_budget + len(chunks) * 5.0
         if estimated_total > _MAX_TYPE_TEXT_OPERATION_TIMEOUT_S:
             raise GlkvmError(
                 "typing request exceeds the operation time limit", category="validation"
             )
-        return estimated_total, chunks
+        return estimated_total, chunks, char_budget
 
     async def _validate_native_keymap(self) -> None:
         """Require the configured native keymap to be advertised by kvmd."""
@@ -613,7 +621,7 @@ class GlkvmClient:
 
     async def type_text(self, text: str, delay: float = 0.02) -> None:
         """Type UTF-8 text through kvmd's printer and optional native keymap."""
-        estimated_total, chunks = self._validate_type_text(text, delay)
+        estimated_total, chunks, char_budget = self._validate_type_text(text, delay)
         keymap = KEYMAP or None
         if keymap is not None:
             await self._validate_native_keymap()
@@ -621,7 +629,6 @@ class GlkvmClient:
         if not text:
             return
 
-        effective_delay = max(delay, 0.005)
         # Fail on missing/invalid authentication before classifying a print
         # request as uncertain. Input requests themselves are never retried.
         await self.login()
@@ -632,10 +639,16 @@ class GlkvmClient:
                         _MAX_OPERATION_TIMEOUT_S,
                         max(
                             _DEFAULT_OPERATION_TIMEOUT_S,
-                            5.0 + len(chunk) * effective_delay * 2.5,
+                            5.0 + len(chunk) * char_budget,
                         ),
                     )
-                    query = {"delay": delay}
+                    # GL firmware uses the slow toggle rather than the delay
+                    # parameter; its fast path can drop HID events. Keep at least
+                    # the same event delay on implementations that honor delay.
+                    query: dict[str, Any] = {
+                        "delay": max(delay, _PRINT_EVENT_DELAY_FLOOR_S),
+                        "slow": True,
+                    }
                     if keymap is not None:
                         query["keymap"] = keymap
                     try:
