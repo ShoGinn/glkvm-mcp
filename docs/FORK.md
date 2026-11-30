@@ -22,9 +22,12 @@ actually exists. A local patch is not an upstream submission or acceptance.
 This fork selectively adapted observation and geometry work from upstream
 commits `39ab476` and `ca11a6f` on 2026-11-30. The imported behavior includes
 regional/compact OCR, post-action observations, screen-derived active bounds,
-read-only video status, and JSON request bodies. These commits are not merged as
-complete upstream changes: automatic EDID actions, jiggler controls, alternate
-keyboard-layout typing, and scrollback reading remain outside this integration.
+read-only video status, and JSON request bodies. This follow-up also adapts the
+1,920-pixel screenshot default and screen metadata from `39ab476` while
+preserving the fork's image-plus-JSON response and bounded text-only
+`observe_screen` contract. These commits are not merged as complete upstream
+changes: automatic EDID actions, jiggler controls, alternate keyboard-layout
+typing, and scrollback reading remain outside this integration.
 The upstream baseline for the fork's original changes remains `5428b80`.
 
 Dependabot is configured for weekly uv dependency and GitHub Actions updates.

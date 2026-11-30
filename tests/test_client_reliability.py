@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, call, patch
 
 import httpx
 
+from glkvm_mcp import kvmd
 from glkvm_mcp.kvmd import GlkvmClient, GlkvmError, InputOutcomeUnknown
 
 
@@ -58,6 +59,84 @@ class ClientReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.client.login.await_args_list, [call(), call(force=True), call()]
         )
+
+    async def test_inactivity_404_is_cached_for_the_session(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.requests.append(request)
+            return httpx.Response(404, request=request)
+
+        self.use_transport(handler)
+        self.client.motion_probe = AsyncMock(
+            return_value={"span_s": 1.0, "diffs": [0.0]}
+        )
+
+        await self.client.interference_check()
+        await self.client.interference_check()
+
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.requests[0].url.path, "/api/hid/inactivity")
+        self.assertIs(self.client._inactivity_supported, False)
+        self.assertEqual(self.client.motion_probe.await_count, 2)
+
+    async def test_non_404_inactivity_failures_are_not_cached(self) -> None:
+        for status_code in (401, 403, 500):
+            with self.subTest(status_code=status_code):
+                if self.client._http is not None:
+                    await self.client._http.aclose()
+                self.requests.clear()
+                self.client._inactivity_supported = None
+
+                def handler(
+                    request: httpx.Request, response_code: int = status_code
+                ) -> httpx.Response:
+                    self.requests.append(request)
+                    return httpx.Response(response_code, request=request)
+
+                self.use_transport(handler)
+                self.client.motion_probe = AsyncMock(
+                    return_value={"span_s": 1.0, "diffs": [0.0]}
+                )
+                await self.client.interference_check()
+                first_count = len(self.requests)
+                await self.client.interference_check()
+
+                self.assertIsNone(self.client._inactivity_supported)
+                self.assertGreater(len(self.requests), first_count)
+
+    async def test_inactivity_timeout_is_not_cached(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.requests.append(request)
+            raise httpx.ReadTimeout("temporary timeout", request=request)
+
+        self.use_transport(handler)
+        self.client.motion_probe = AsyncMock(
+            return_value={"span_s": 1.0, "diffs": [0.0]}
+        )
+
+        await self.client.interference_check()
+        await self.client.interference_check()
+
+        self.assertEqual(len(self.requests), 2)
+        self.assertIsNone(self.client._inactivity_supported)
+
+    async def test_forced_login_clears_cached_endpoint_capabilities(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"ok": True, "result": {"token": "t" * 40}},
+                request=request,
+            )
+
+        self.use_transport(handler)
+        self.client._inactivity_supported = False
+        with (
+            patch.object(kvmd, "PASSWORD", "test-password"),
+            patch.object(self.client, "_save_token_file"),
+        ):
+            token = await GlkvmClient.login(self.client, force=True)
+
+        self.assertEqual(token, "t" * 40)
+        self.assertIsNone(self.client._inactivity_supported)
 
     async def test_type_text_timeout_is_uncertain_and_is_not_retried(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
