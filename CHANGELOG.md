@@ -6,6 +6,25 @@ Original authorship and history remain in Git. See [fork stewardship](docs/FORK.
 
 ## Unreleased
 
+### 2026-11-30 — screen metadata and input cleanup reliability
+
+- Default standalone screenshots and OCR images to a 1920-pixel maximum width;
+  include the JPEG and compact text/structured metadata for source resolution,
+  actual encoded dimensions, scale, crop origin, active desktop bounds, and frame
+  hash. Continue the selective screenshot/coordinate adaptation from upstream
+  commit `39ab476`. Report fresh active bounds from `snapshot_info` and retain
+  full-screen coordinates for regional crops.
+- Cache `/api/hid/inactivity` as unsupported only after a structured 404, skip
+  repeat probes for that authenticated session, and clear the capability cache
+  after forced authentication. Other failures continue to use the motion
+  fallback without marking the endpoint unsupported.
+- Attempt one bounded, cancellation-shielded mouse-button release after a drag
+  press request, even when a move or cancellation interrupts the drag. Preserve
+  the original failure if cleanup also fails; a failed network cleanup does not
+  establish physical release.
+- Clarify MCP coordinate, compact observation, and post-action inspection
+  guidance. No hardware verification is claimed.
+
 ### 2026-11-30 — protocol and runtime CI coverage
 
 - Exercise tool schemas and JSON/image responses through FastMCP's in-memory

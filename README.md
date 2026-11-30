@@ -81,10 +81,16 @@ and artifact directory, which are checked when those tools are called.
 
 Screen:
 
-- `screenshot` - live frame as an image, content-sized to taste
+- `screenshot` - fresh JPEG plus compact metadata and structured content. The
+  default `max_width=1920` returns 1080p captures at 1:1; larger captures are
+  scaled. The metadata reports source resolution, actual encoded image size,
+  scale, crop origin, active desktop bounds, and frame hash. Optional
+  `region=[x,y,width,height]` crops in full-screen target pixels. A nonpositive
+  `max_width` keeps the native image size; tiny positive values retain at least
+  one pixel in each output dimension.
 - `observe_screen` - fresh capture summarized as bounded OCR text, with native-pixel boxes, confidence estimates, capture receipt time, frame hash, and OCR cache metadata; it returns one JSON text block and no image/resource blocks. `line_selection="bottom"` selects the last screen lines for terminal prompts. `save_frame=true` stores a unique read-only PNG locally and returns its absolute path, byte count, hash, and provenance.
-- `screen_elements` - defaults to the existing OCR tree and image; optional `mode="lines"|"text"|"find"|"diff"` returns compact OCR, and `region=[x,y,width,height]` crops OCR while preserving full-screen coordinates. Text output is capped at 100 lines and 32,768 serialized characters.
-- `snapshot_info` - display resolution and a frame hash to test freshness
+- `screen_elements` - defaults to the existing OCR tree and image; optional `mode="lines"|"text"|"find"|"diff"` returns compact OCR, and `region=[x,y,width,height]` crops OCR while preserving full-screen coordinates. Text output is capped at 100 lines and 32,768 serialized characters. Included images default to a 1920-pixel maximum width and report actual image dimensions, scale, and crop origin.
+- `snapshot_info` - fresh display resolution, active desktop bounds, and frame hash to test freshness
 - `video_state` - read HDMI signal, source resolution, and capture rate
 
 Input (coordinates are target-screen pixels):
@@ -92,10 +98,11 @@ Input (coordinates are target-screen pixels):
 - `click_at`, `click_text`, `move_mouse`, `mouse_relative`, `drag`, `scroll`; `click_text` also supports `near=[x,y]`, a named `anchor`, and `dx`/`dy` offsets
 - `key`, `key_combo`, `type_text` - keys are KeyboardEvent.code names, so `MetaLeft` opens the target's Start menu; `type_text` sends arbitrary Unicode and supports `echo_text=false` to omit the typed value from its result
 - `click_at`, `click_text`, `scroll`, `key`, `key_combo`, and `type_text` accept `inspect_after="lines"|"text"|"diff"|"tree"` or `return_screenshot=true` to include a fresh post-action observation in the same call. When a follow-up capture fails, the result says the input completed and should not be repeated without checking the target. Cropped screenshots include their full-screen pixel origin.
+- `drag` makes one bounded, cancellation-shielded release request after the press has succeeded or has an uncertain outcome, including when a later movement is interrupted. If the KVM connection fails during cleanup, the tool cannot guarantee that the physical button was released.
 
 State and safety:
 
-- `human_activity` - warns when input the tool did not produce is happening (keyboard/mouse inactivity counter, or screen motion as fallback)
+- `human_activity` - warns when input the tool did not produce is happening (keyboard/mouse inactivity counter, or screen motion as fallback). A structured 404 from `/api/hid/inactivity` is cached for the current authenticated session; the tool then uses screen motion without repeatedly probing the missing endpoint. A forced login clears this capability cache.
 - `refresh_auth` - forces a new KVM login and returns only success or a sanitized failure category
 - `kvmd_api` - raw GET/POST passthrough for anything the driver does not wrap; use `as_json=true` for endpoints that require a JSON request body
 

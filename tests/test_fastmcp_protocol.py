@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import io
 import json
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -95,6 +97,7 @@ class FastMCPProtocolTests(unittest.IsolatedAsyncioTestCase):
                 properties = schema["properties"]
                 self.assertEqual(properties["mode"]["default"], "tree")
                 self.assertIs(properties["include_image"]["default"], True)
+                self.assertEqual(properties["max_width"]["default"], 1920)
 
                 result = await protocol.call_tool("screen_elements", {})
 
@@ -108,6 +111,115 @@ class FastMCPProtocolTests(unittest.IsolatedAsyncioTestCase):
         image_dump = image_blocks[0].model_dump(by_alias=True)
         self.assertEqual(image_dump["mimeType"], "image/jpeg")
         self.assertTrue(image_dump["data"])
+
+    async def test_screenshot_default_is_full_1080p_with_coordinate_metadata(
+        self,
+    ) -> None:
+        image = _frame(1920, 1080)
+        info = {
+            "frame_sha": "screen-hash",
+            "width": 1920,
+            "height": 1080,
+            "resolution": {"width": 1920, "height": 1080},
+            "active_left_px": 96,
+            "active_width_px": 1728,
+            "active_bounds": {"left_px": 96, "width_px": 1728},
+        }
+        with patch.object(server, "_snap", new=AsyncMock(return_value=(image, info))):
+            async with Client(server.mcp) as protocol:
+                tools = {tool.name: tool for tool in await protocol.list_tools()}
+                screenshot_schema = tools["screenshot"].model_dump(by_alias=True)[
+                    "inputSchema"
+                ]
+                self.assertEqual(
+                    screenshot_schema["properties"]["max_width"]["default"], 1920
+                )
+                result = await protocol.call_tool("screenshot", {})
+
+        image_blocks = [item for item in result.content if item.type == "image"]
+        self.assertEqual(len(image_blocks), 1)
+        decoded = Image.open(io.BytesIO(base64.b64decode(image_blocks[0].data)))
+        self.assertEqual(decoded.size, (1920, 1080))
+        structured = _structured_content(result)
+        text_payload, _ = _json_content(result)
+        self.assertEqual(text_payload, structured)
+        self.assertEqual(structured["resolution"], {"width": 1920, "height": 1080})
+        self.assertEqual(
+            (structured["image_width"], structured["image_height"]), (1920, 1080)
+        )
+        self.assertEqual(structured["scale"], 1.0)
+        self.assertEqual(structured["image_origin_px"], [0, 0])
+        self.assertEqual(structured["active_bounds"], {"left_px": 96, "width_px": 1728})
+        self.assertEqual(structured["frame_sha"], "screen-hash")
+
+    async def test_screenshot_crop_scale_and_small_width_report_decoded_dimensions(
+        self,
+    ) -> None:
+        image = _frame(200, 103)
+        info = {
+            "frame_sha": "odd-aspect-hash",
+            "width": 200,
+            "height": 103,
+            "resolution": {"width": 200, "height": 103},
+            "active_left_px": 0,
+            "active_width_px": 200,
+            "active_bounds": {"left_px": 0, "width_px": 200},
+        }
+        with patch.object(server, "_snap", new=AsyncMock(return_value=(image, info))):
+            async with Client(server.mcp) as protocol:
+                scaled = await protocol.call_tool(
+                    "screenshot", {"max_width": 100, "region": [20, 10, 160, 82]}
+                )
+                tiny = await protocol.call_tool("screenshot", {"max_width": 1})
+                no_resize = await protocol.call_tool("screenshot", {"max_width": 0})
+                negative_width = await protocol.call_tool(
+                    "screenshot", {"max_width": -1}
+                )
+
+        for response, expected_size in (
+            (scaled, (100, 51)),
+            (tiny, (1, 1)),
+            (no_resize, (200, 103)),
+            (negative_width, (200, 103)),
+        ):
+            with self.subTest(expected_size=expected_size):
+                image_block = next(
+                    item for item in response.content if item.type == "image"
+                )
+                decoded = Image.open(io.BytesIO(base64.b64decode(image_block.data)))
+                self.assertEqual(decoded.size, expected_size)
+                structured = _structured_content(response)
+                self.assertEqual(
+                    (structured["image_width"], structured["image_height"]),
+                    expected_size,
+                )
+
+        metadata = _structured_content(scaled)
+        self.assertEqual(metadata["resolution"], {"width": 200, "height": 103})
+        self.assertEqual(metadata["image_origin_px"], [20, 10])
+        self.assertEqual(metadata["region"], [20, 10, 160, 82])
+        self.assertEqual(metadata["scale"], 0.625)
+        tiny_meta = _structured_content(tiny)
+        self.assertEqual(tiny_meta["scale"], 0.005)
+        self.assertEqual(_structured_content(no_resize)["scale"], 1.0)
+        self.assertEqual(_structured_content(negative_width)["scale"], 1.0)
+
+    async def test_screenshot_region_requires_integer_full_screen_pixels(self) -> None:
+        snap = AsyncMock(return_value=(_frame(), {"frame_sha": "x"}))
+        with patch.object(server, "_snap", new=snap):
+            with self.assertRaises(kvmd.GlkvmError) as caught:
+                await server.screenshot(region=[1.5, 0, 20, 20])
+            snap.reset_mock()
+            async with Client(server.mcp) as protocol:
+                result = await protocol.call_tool(
+                    "screenshot",
+                    {"region": [1.5, 0, 20, 20]},
+                    raise_on_error=False,
+                )
+        self.assertEqual(caught.exception.category, "validation")
+        self.assertIn("region values must be integers", str(caught.exception))
+        self.assertTrue(result.is_error)
+        snap.assert_not_awaited()
 
     async def test_regional_ocr_text_and_structured_content_match_and_stay_bounded(
         self,

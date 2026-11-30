@@ -20,11 +20,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+import anyio
 from fastmcp import FastMCP
 from fastmcp.tools.base import ToolResult
 from fastmcp.utilities.types import Image
 from mcp.types import TextContent
 from PIL import Image as PILImage
+from pydantic import StrictInt
 
 from .kvmd import GlkvmClient, GlkvmError, InputOutcomeUnknown, safe_error_details
 from .vision import (
@@ -40,11 +42,18 @@ from .vision import (
 mcp = FastMCP(
     "glkvm",
     instructions=(
-        "Drive and observe the GLKVM KVM session (target machine screen, 2560x1440). "
-        "Coordinates are target-screen pixels. Prefer observe_screen() for bounded text-only "
-        "checks; use screenshot() when visual context or OCR verification is needed. "
-        "Use screen_elements() when clickable OCR boxes are needed. "
-        "Inspect the target before using click_at/click_text/key/key_combo/type_text to act. "
+        "Drive and observe the GLKVM target. Captured display resolution can vary. "
+        "Input coordinates and OCR boxes use full-screen target pixels; regional crops "
+        "include their full-screen origin. screenshot() returns image dimensions, scale, "
+        "and crop origin so image pixels can be mapped back to target coordinates. "
+        "Prefer observe_screen() for bounded text-only checks, or screen_elements() "
+        "with mode='lines'/'text'/'diff' and include_image=False for compact OCR. "
+        "Use region=[x,y,width,height] to inspect a bounded area while keeping full-screen "
+        "coordinates. Use screenshot() for visual context. For supported input tools, "
+        "inspect_after='lines'/'text'/'diff' or return_screenshot=True provides a fresh "
+        "post-action observation on click_at, click_text, scroll, key, key_combo, "
+        "and type_text. Inspect the target before click_at/click_text/key/key_combo/"
+        "type_text actions. "
         "Keyboard keys are KeyboardEvent.code names (MetaLeft/KeyA/Enter/F1/Escape/...). "
         "File transfer needs no target agent: msd_push_files wraps files in a FAT image and "
         "attaches it as a USB drive on the target; msd_pull_files streams that image back "
@@ -61,6 +70,7 @@ _last_lines_snapshot: dict[
 ] = {}
 _MAX_INSPECTION_LINES = 100
 _MAX_INSPECTION_CHARS = 32_768
+_DRAG_RELEASE_TIMEOUT_S = 5.0
 
 
 def _utc_now() -> str:
@@ -277,11 +287,15 @@ def _observation_payload(
 async def _snap() -> tuple[PILImage.Image, dict[str, Any]]:
     img, sha = await client.snapshot()
     pixel_identity = _pixel_sha256(img)
+    active_left, active_width = getattr(client, "active_bounds", (0, img.width))
     info = {
         "frame_sha": sha,
+        "width": img.width,
+        "height": img.height,
         "resolution": {"width": img.width, "height": img.height},
-        "active_left_px": getattr(client, "active_bounds", (0, img.width))[0],
-        "active_width_px": getattr(client, "active_bounds", (0, img.width))[1],
+        "active_left_px": active_left,
+        "active_width_px": active_width,
+        "active_bounds": {"left_px": active_left, "width_px": active_width},
         "ms_since_frame_capture": None,
         "cached_element_tree": any(
             key[:2] == (sha, pixel_identity) for key in _tree_cache
@@ -290,16 +304,18 @@ async def _snap() -> tuple[PILImage.Image, dict[str, Any]]:
     return img, info
 
 
-def _scale_img(img: PILImage.Image, max_w: int, quality: int) -> tuple[bytes, float]:
+def _scale_img(
+    img: PILImage.Image, max_w: int, quality: int
+) -> tuple[bytes, float, int, int]:
     if max_w > 0 and img.width > max_w:
         r = max_w / img.width
-        img = img.resize((max_w, max(1, int(img.height * r))))
+        img = img.resize((max_w, max(1, round(img.height * r))))
         scale = r
     else:
         scale = 1.0
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=quality)
-    return buf.getvalue(), scale
+    return buf.getvalue(), scale, img.width, img.height
 
 
 def _norm_region(
@@ -307,14 +323,11 @@ def _norm_region(
 ) -> tuple[int, int, int, int] | None:
     if region is None:
         return None
-    if len(region) != 4:
+    if not isinstance(region, list) or len(region) != 4:
         raise GlkvmError("region must be [x, y, width, height]", category="validation")
-    try:
-        x, y, w, h = (int(value) for value in region)
-    except (TypeError, ValueError) as exc:
-        raise GlkvmError(
-            "region values must be integers", category="validation"
-        ) from exc
+    if any(type(value) is not int for value in region):
+        raise GlkvmError("region values must be integers", category="validation")
+    x, y, w, h = region
     if x < 0 or y < 0 or w < 4 or h < 4 or x + w > width or y + h > height:
         raise GlkvmError(
             "region must fit within the current screen", category="validation"
@@ -617,11 +630,11 @@ async def _with_post_action(
             if normalized_region
             else img
         )
-        data, scale = _scale_img(view, max_width, 80)
+        data, scale, image_width, image_height = _scale_img(view, max_width, 80)
         payload["screenshot"] = {
             **info,
-            "image_width": round(view.width * scale),
-            "image_height": round(view.height * scale),
+            "image_width": image_width,
+            "image_height": image_height,
             "scale": round(scale, 6),
             "image_origin_px": [
                 normalized_region[0] if normalized_region else 0,
@@ -645,14 +658,47 @@ async def _with_post_action(
 
 
 @mcp.tool()
-async def screenshot(max_width: int = 1600, quality: int = 80) -> Image:
-    """Live screenshot of the target machine's screen (JPEG).
+async def screenshot(
+    max_width: int = 1920,
+    quality: int = 80,
+    region: list[StrictInt] | None = None,
+) -> ToolResult:
+    """Return a fresh JPEG and compact metadata for full-screen coordinate mapping.
 
-    Returns the image; screen_elements() returns the same frame's OCR tree with
-    clickable bboxes in full-resolution screen pixels."""
+    max_width defaults to 1920. A regional crop uses full-screen pixels and
+    returns its origin, actual encoded dimensions, and scale.
+    """
     img, info = await _snap()
-    data, _ = _scale_img(img, max_width, quality)
-    return Image(data=data, format="jpeg")
+    normalized_region = _norm_region(region, img.width, img.height)
+    view = (
+        img.crop(
+            (
+                normalized_region[0],
+                normalized_region[1],
+                normalized_region[0] + normalized_region[2],
+                normalized_region[1] + normalized_region[3],
+            )
+        )
+        if normalized_region
+        else img
+    )
+    data, scale, image_width, image_height = _scale_img(view, max_width, quality)
+    metadata = {
+        **info,
+        "image_width": image_width,
+        "image_height": image_height,
+        "scale": round(scale, 6),
+        "image_origin_px": [
+            normalized_region[0] if normalized_region else 0,
+            normalized_region[1] if normalized_region else 0,
+        ],
+        "region": list(normalized_region) if normalized_region else None,
+    }
+    serialized = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))
+    return ToolResult(
+        content=[Image(data=data, format="jpeg"), TextContent(text=serialized)],
+        structured_content=metadata,
+    )
 
 
 @mcp.tool()
@@ -867,7 +913,7 @@ async def observe_screen(
 async def screen_elements(
     letters: bool = False,
     min_score: float = 0.45,
-    max_width: int = 1600,
+    max_width: int = 1920,
     force_refresh: bool = False,
     mode: Literal["tree", "lines", "text", "find", "diff"] = "tree",
     region: list[int] | None = None,
@@ -909,6 +955,13 @@ async def screen_elements(
         **tree["frame"],
         "active_left_px": info["active_left_px"],
         "active_width_px": info["active_width_px"],
+        "active_bounds": info.get(
+            "active_bounds",
+            {
+                "left_px": info["active_left_px"],
+                "width_px": info["active_width_px"],
+            },
+        ),
         "cached": cached,
     }
     if resolved_mode == "lines":
@@ -960,10 +1013,14 @@ async def screen_elements(
             if normalized_region
             else img
         )
-        data, scale = _scale_img(view, max_width, 80)
-        result["frame"]["image_w"] = round(view.width * scale)
-        result["frame"]["image_h"] = round(view.height * scale)
+        data, scale, image_width, image_height = _scale_img(view, max_width, 80)
+        result["frame"]["image_w"] = image_width
+        result["frame"]["image_h"] = image_height
         result["frame"]["scale"] = round(scale, 6)
+        result["frame"]["image_origin_px"] = [
+            normalized_region[0] if normalized_region else 0,
+            normalized_region[1] if normalized_region else 0,
+        ]
         image_content = Image(data=data, format="jpeg")
     return _json_tool_result(result, image_content)
 
@@ -1122,21 +1179,49 @@ async def drag(
     steps: int = 14,
     settle_ms: int = 120,
 ) -> dict:
-    """Press at (x1,y1), interpolate to (x2,y2), release. Screen-pixel coords."""
+    """Press, move, and release in screen pixels, attempting release after errors.
+
+    If the press or movement outcome is uncertain, cleanup sends one release
+    request. A failed release request cannot guarantee the device released.
+    """
     if not (1 <= steps <= 60):
         return {"ok": False, "error": "steps must be 1..60"}
     await _snap()
     await client.interference_check()
     await client.mouse_move(x1, y1)
     await asyncio.sleep(settle_ms / 1000)
-    await client.mouse_button(button, True)
-    for i in range(1, steps + 1):
-        xi = x1 + (x2 - x1) * i / steps
-        yi = y1 + (y2 - y1) * i / steps
-        await client.mouse_move(xi, yi)
-        await asyncio.sleep(0.016)
-    await asyncio.sleep(settle_ms / 1000)
-    await client.mouse_button(button, False)
+    press_attempted = False
+    primary_error: BaseException | None = None
+    try:
+        # Mark before the request: a timeout/cancellation can happen after the
+        # target received the press but before its response reaches this client.
+        press_attempted = True
+        await client.mouse_button(button, True)
+        for i in range(1, steps + 1):
+            xi = x1 + (x2 - x1) * i / steps
+            yi = y1 + (y2 - y1) * i / steps
+            await client.mouse_move(xi, yi)
+            await asyncio.sleep(0.016)
+        await asyncio.sleep(settle_ms / 1000)
+    except BaseException as exc:
+        primary_error = exc
+        raise
+    finally:
+        if press_attempted:
+            with anyio.move_on_after(_DRAG_RELEASE_TIMEOUT_S, shield=True) as cleanup:
+                try:
+                    # One intentional cleanup attempt only; never replay a press
+                    # or movement request after an uncertain HID outcome. Shield
+                    # the bounded release await from the caller's cancel scope.
+                    await client.mouse_button(button, False)
+                except BaseException:
+                    if primary_error is None:
+                        raise
+            if cleanup.cancel_called and primary_error is None:
+                raise TimeoutError("drag release request timed out")
+    # A cancellation raised during the shielded release remains pending until
+    # cleanup finishes; deliver it before reporting a successful drag.
+    await anyio.lowlevel.checkpoint_if_cancelled()
     return {"ok": True, "drag": [[x1, y1], [x2, y2]], "button": button}
 
 
@@ -1491,12 +1576,15 @@ async def human_activity(motion: bool = True) -> dict:
 
 @mcp.tool()
 async def snapshot_info() -> dict:
-    """Target display resolution + one fresh frame hash (cheap freshness probe)."""
-    _, sha = await client.snapshot()
+    """Fresh frame dimensions, active bounds, and hash (no input or EDID writes)."""
+    _, info = await _snap()
     return {
         "ok": True,
-        "resolution": {"width": client.resolution[0], "height": client.resolution[1]},
-        "frame_sha": sha,
+        "frame_sha": info["frame_sha"],
+        "resolution": info["resolution"],
+        "active_left_px": info["active_left_px"],
+        "active_width_px": info["active_width_px"],
+        "active_bounds": info["active_bounds"],
     }
 
 

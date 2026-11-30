@@ -169,6 +169,7 @@ class GlkvmClient:
         self._active_left_px = 0
         self._active_width_px = 2560
         self._geometry_initialized = False
+        self._inactivity_supported: bool | None = None
         self.last_input_ts = 0.0  # time of last HID event WE sent
         self._motion_ref: tuple[float, list[float]] | None = None
 
@@ -234,6 +235,10 @@ class GlkvmClient:
                     "KVM authentication was rejected", category="authentication"
                 )
             self._token = j["result"]["token"]
+            if force:
+                # A forced login may follow a kvmd restart, so discard cached
+                # endpoint capabilities learned from the previous session.
+                self._inactivity_supported = None
             self._save_token_file(self._token)
             return self._token
 
@@ -676,7 +681,13 @@ class GlkvmClient:
     # -- state / activity --------------------------------------------------------
 
     async def inactivity(self) -> float:
-        j = await self.get_json("/api/hid/inactivity")
+        try:
+            j = await self.get_json("/api/hid/inactivity")
+        except GlkvmError as exc:
+            if exc.status_code == 404:
+                self._inactivity_supported = False
+            raise
+        self._inactivity_supported = True
         return float(j.get("inactivity", -1))
 
     async def hid_state(self) -> dict:
@@ -712,10 +723,11 @@ class GlkvmClient:
         frames changing while this tool was idle (quiet) imply an active person
         or another client on the target."""
         inact: float | None = None
-        try:
-            inact = await self.inactivity()
-        except Exception:
-            pass
+        if self._inactivity_supported is not False:
+            try:
+                inact = await self.inactivity()
+            except Exception:
+                pass
         quiet = time.time() - self.last_input_ts
         out: dict[str, Any] = {
             "hid_inactivity_s": round(inact, 1)
