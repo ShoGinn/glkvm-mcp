@@ -26,7 +26,7 @@ Upstream reports building and verifying against a GL.iNet RM10 running kvmd 4.82
 
 ## Requirements
 
-- Python 3.12+ with uv
+- Python 3.14+ with uv
 - A GLKVM device reachable over HTTPS, and its web UI password
 - OCR runs locally with rapidocr-onnxruntime on CPU. OCR text and tool results go to your MCP client; `screenshot` returns image content to that client.
 
@@ -126,9 +126,12 @@ before input starts. A timed-out `type_text` request returns `status="uncertain"
 kvmd may have received some or all of the input. Input requests are never
 automatically retried; inspect the target before trying again.
 
-Python 3.14 is pinned in `.python-version` and CI. The package declares Python
-3.12+; the automated workflow currently checks only 3.14. Sync and run the same checks
-used in CI with:
+Python 3.14 is pinned in `.python-version` for local development. The package
+requires Python 3.14 or later. The current locked ONNX Runtime dependency has
+no Python 3.15 wheel, so the CI matrix selects Python 3.14. Lint and type checks
+run on Ubuntu; the offline unittest suite runs on Ubuntu and macOS. The matrix
+explicitly selects and asserts each Python version.
+Sync and run the checks locally with:
 
 ```sh
 uv sync --locked
@@ -155,7 +158,10 @@ Absolute mouse mapping is recalibrated from a fresh frame before absolute-coordi
 
 The upstream README reports live verification of keyboard (keys, combos, Unicode typing over `/api/hid/print`), mouse absolute/relative/wheel/drag, caps-lock LED echo probe, snapshot, OCR tree, MSD push/pull byte-exact roundtrip. Upstream lists these as not exercised live: `msd_connect`/`msd_disconnect` attach/detach (deliberately - it injects a USB-drive event into the session in use), horizontal wheel direction, and `human_activity` against a genuinely concurrent human operator.
 
-Fork tests use mocks and local artifacts; they do not establish fresh hardware
+FastMCP in-memory protocol tests mock KVM/OCR behavior and reject unexpected HTTP
+requests. The separate OCR runtime smoke test runs the bundled models on a
+deterministic blank frame to exercise native dependencies without a device,
+network access, or model downloads. These checks do not establish fresh hardware
 verification. For each hardware check, record the commit, model, firmware,
 resolution, tools exercised, and outcome. No console actions are needed to run
 the offline checks above.

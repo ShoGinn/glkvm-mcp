@@ -8,8 +8,9 @@ permissions:
   contents: read
 
 jobs:
-  checks:
+  lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -21,4 +22,48 @@ jobs:
       - run: uv run --frozen ruff check .
       - run: uv run --frozen ruff format --check .
       - run: uv run --frozen ty check glkvm_mcp
+
+  tests:
+    name: unittest (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.14"
+          - os: macos-latest
+            python-version: "3.14"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.5"
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      - name: Sync locked dependencies with selected Python
+        run: uv sync --locked --python "${{ matrix.python-version }}"
+      - name: Verify selected Python
+        run: >-
+          uv run --frozen python -c 'import sys; assert f"{sys.version_info.major}.{sys.version_info.minor}" == "${{ matrix.python-version }}", sys.version'
       - run: uv run --frozen python -m unittest discover -s tests -v
+
+  checks:
+    if: always()
+    needs:
+      - lint
+      - tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require lint and every test variant to pass
+        env:
+          LINT_RESULT: ${{ needs.lint.result }}
+          TESTS_RESULT: ${{ needs.tests.result }}
+        run: |
+          if [[ "$LINT_RESULT" != "success" || "$TESTS_RESULT" != "success" ]]; then
+            echo "lint result: $LINT_RESULT"
+            echo "test matrix result: $TESTS_RESULT"
+            exit 1
+          fi
