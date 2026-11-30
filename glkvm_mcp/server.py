@@ -1391,9 +1391,44 @@ async def key_combo(
 ) -> Any:
     """Send a chorded shortcut, e.g. ["MetaLeft", "KeyE"] (Win+E File Explorer),
     ["ControlLeft", "ShiftLeft", "KeyR"], ["AltLeft", "Tab"]. Pressed in order,
-    released in reverse."""
+    released in reverse. If its outcome is uncertain, inspect the target and
+    keyboard state before retrying the full chord."""
     await _prepare_action(inspect_after, region)
-    await client.key_combo(keys)
+    try:
+        await client.key_combo(keys)
+    except InputOutcomeUnknown as exc:
+        return _structured_error(
+            {
+                "ok": False,
+                "status": "uncertain",
+                "error": (
+                    "shortcut may have partially taken effect; inspect the target "
+                    "and keyboard state before retrying the full chord"
+                ),
+                "failure": safe_error_details(exc),
+            }
+        )
+    except GlkvmError as exc:
+        if exc.category == "validation":
+            return _structured_error(
+                {
+                    "ok": False,
+                    "status": "rejected",
+                    "error": "shortcut rejected before input",
+                    "failure": safe_error_details(exc),
+                }
+            )
+        return _structured_error(
+            {
+                "ok": False,
+                "status": "uncertain",
+                "error": (
+                    "shortcut outcome is uncertain; inspect the target and keyboard "
+                    "state before retrying the full chord"
+                ),
+                "failure": safe_error_details(exc),
+            }
+        )
     return await _with_post_action(
         {"ok": True, "keys": keys},
         inspect_after=inspect_after,

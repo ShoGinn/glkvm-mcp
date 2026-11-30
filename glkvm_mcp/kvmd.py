@@ -142,7 +142,7 @@ class InputOutcomeUnknown(GlkvmError):
     """An input request may have reached the target, so automatic retry is unsafe."""
 
     def __init__(self, *, category: str = "timeout") -> None:
-        super().__init__("typing request outcome is uncertain", category=category)
+        super().__init__("input request outcome is uncertain", category=category)
 
 
 def safe_error_details(exc: BaseException) -> dict[str, Any]:
@@ -431,14 +431,88 @@ class GlkvmClient:
 
     async def key_combo(self, keys: list[str], hold_s: float = 0.06) -> None:
         """Press all keys (e.g. MetaLeft+KeyE), release in reverse."""
-        for k in keys:
-            await self.key_down(k)
-            await asyncio.sleep(0.02)
-        if hold_s > 0:
-            await asyncio.sleep(hold_s)
-        for k in reversed(keys):
-            await self.key_up(k)
-            await asyncio.sleep(0.02)
+        if not isinstance(keys, list) or any(
+            not isinstance(key, str)
+            or not key
+            or any(character.isspace() for character in key)
+            for key in keys
+        ):
+            raise GlkvmError(
+                "key combo contains a malformed key name", category="validation"
+            )
+        if not keys:
+            return
+
+        attempted: list[str] = []
+        primary_error: BaseException | None = None
+        try:
+            for key in keys:
+                # A failed or cancelled response can still mean kvmd received
+                # the press, so include it in cleanup before awaiting it.
+                attempted.append(key)
+                await self.key_down(key)
+                await asyncio.sleep(0.02)
+            if hold_s > 0:
+                await asyncio.sleep(hold_s)
+        except BaseException as exc:
+            primary_error = exc
+
+        cleanup_error: BaseException | None = None
+        cleanup_signal: BaseException | None = None
+        cleanup_timed_out = False
+        pending = attempted.copy()
+        with anyio.move_on_after(_KEY_RELEASE_TIMEOUT_S, shield=True) as cleanup:
+            while pending:
+                # Pop before awaiting so a key gets at most one release attempt.
+                key = pending.pop()
+                # Each release is attempted at most once. An individual
+                # immediate error does not prevent trying the remaining keys.
+                try:
+                    await self.key_up(key)
+                except BaseException as exc:
+                    if cleanup.cancel_called:
+                        cleanup_timed_out = True
+                        break
+                    if isinstance(exc, Exception):
+                        if cleanup_error is None:
+                            cleanup_error = exc
+                    elif cleanup_signal is None:
+                        cleanup_signal = exc
+                if pending:
+                    try:
+                        await asyncio.sleep(0.02)
+                    except BaseException as exc:
+                        if cleanup.cancel_called:
+                            cleanup_timed_out = True
+                            break
+                        if isinstance(exc, Exception):
+                            if cleanup_error is None:
+                                cleanup_error = exc
+                        elif cleanup_signal is None:
+                            cleanup_signal = exc
+
+        if primary_error is not None:
+            if isinstance(primary_error, anyio.get_cancelled_exc_class()):
+                raise primary_error
+            if not isinstance(primary_error, Exception):
+                raise primary_error
+            category = safe_error_details(primary_error)["category"]
+            raise InputOutcomeUnknown(category=category) from primary_error
+        if cleanup_signal is not None:
+            raise cleanup_signal
+        if cleanup_timed_out:
+            raise InputOutcomeUnknown(category="timeout")
+
+        # A caller cancellation is shielded only until every release attempt
+        # has finished. Deliver it before reporting success or a cleanup error.
+        await anyio.lowlevel.checkpoint_if_cancelled()
+        if cleanup_error is not None:
+            if isinstance(cleanup_error, anyio.get_cancelled_exc_class()):
+                raise cleanup_error
+            if not isinstance(cleanup_error, Exception):
+                raise cleanup_error
+            category = safe_error_details(cleanup_error)["category"]
+            raise InputOutcomeUnknown(category=category) from cleanup_error
 
     def _validate_type_text(self, text: str, delay: float) -> tuple[float, list[str]]:
         if not 0.0 <= delay <= _MAX_TYPE_TEXT_DELAY_S:

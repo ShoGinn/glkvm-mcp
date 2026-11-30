@@ -314,6 +314,79 @@ class FastMCPProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private transport response body", serialized)
         type_text.assert_awaited_once_with(secret_input, 0.01)
 
+    async def test_uncertain_key_combo_error_discourages_full_chord_replay(
+        self,
+    ) -> None:
+        uncertain = kvmd.InputOutcomeUnknown(category="timeout")
+        uncertain.args = ("private transport response body",)
+        keys = ["ControlLeft", "ShiftLeft", "KeyR"]
+        with patch.object(
+            self.kvm, "key_combo", new=AsyncMock(side_effect=uncertain)
+        ) as key_combo:
+            async with Client(server.mcp) as protocol:
+                result = await protocol.call_tool(
+                    "key_combo", {"keys": keys}, raise_on_error=False
+                )
+
+        structured = _structured_content(result)
+        text_payload, serialized = _json_content(result)
+        self.assertEqual(text_payload, structured)
+        self.assertTrue(result.is_error)
+        self.assertFalse(structured["ok"])
+        self.assertEqual(structured["status"], "uncertain")
+        self.assertEqual(structured["failure"], {"category": "timeout"})
+        self.assertIn("before retrying the full chord", structured["error"])
+        self.assertNotIn("private transport response body", serialized)
+        key_combo.assert_awaited_once_with(keys)
+
+    async def test_successful_key_combo_keeps_post_action_observation(self) -> None:
+        keys = ["ControlLeft", "ShiftLeft", "KeyR"]
+        frame = _frame(100, 80)
+        tree = {
+            "frame": {"w": 100, "h": 80, "sha12": "combo-frame"},
+            "blocks": [
+                {
+                    "lines": [
+                        {
+                            "id": "line-1",
+                            "text": "Reload complete",
+                            "score": 0.99,
+                            "bbox": [10, 12, 40, 8],
+                        }
+                    ]
+                }
+            ],
+        }
+        with (
+            patch.object(self.kvm, "key_combo", new=AsyncMock()) as key_combo,
+            patch.object(
+                server,
+                "_snap",
+                new=AsyncMock(
+                    return_value=(
+                        frame,
+                        {"frame_sha": "combo-frame", "active_left_px": 0},
+                    )
+                ),
+            ) as snap,
+            patch.object(server, "_tree_for", return_value=(tree, False)),
+        ):
+            async with Client(server.mcp) as protocol:
+                result = await protocol.call_tool(
+                    "key_combo",
+                    {"keys": keys, "inspect_after": "lines", "settle_ms": 0},
+                )
+
+        structured = _structured_content(result)
+        self.assertFalse(result.is_error)
+        self.assertEqual(structured["ok"], True)
+        self.assertEqual(structured["keys"], keys)
+        self.assertEqual(
+            structured["inspection"]["lines"][0]["text"], "Reload complete"
+        )
+        key_combo.assert_awaited_once_with(keys)
+        snap.assert_awaited_once()
+
     async def test_key_repeat_reports_completed_and_uncertain_taps(self) -> None:
         key_tap = AsyncMock(side_effect=[None, OSError("private transport detail")])
         with patch.object(self.kvm, "key_tap", new=key_tap):

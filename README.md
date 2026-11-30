@@ -124,6 +124,11 @@ Input (coordinates are target-screen pixels):
   movement is interrupted. `key_tap` uses the same bounded cleanup pattern
   after a successful or ambiguous key press. A failed network cleanup cannot
   guarantee that the physical input was released.
+- `key_combo` attempts one bounded, cancellation-shielded release for each
+  attempted key press, in reverse order, including an ambiguous press failure.
+  Empty or whitespace-containing key names are rejected before HID input; an
+  empty chord remains a no-op. If a chord result is uncertain, inspect the
+  target and keyboard state before retrying the full chord.
 - Repeated key taps and `click_text` clicks stop on the first failure and report completed inputs plus the uncertain current input; inspect the target before retrying. If typing completes but the optional Enter tap is uncertain, the result identifies the completed text separately and advises retrying Enter alone if needed.
 
 State and safety:
