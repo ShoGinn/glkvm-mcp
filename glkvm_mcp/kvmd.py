@@ -26,6 +26,7 @@ import ssl
 import time
 from typing import Any, BinaryIO, cast
 
+import anyio
 import httpx
 from PIL import Image as PILImage
 
@@ -45,6 +46,7 @@ _CONNECT_TIMEOUT_S = 5.0
 _MAX_TYPE_TEXT_CHARS = 9_000
 _MAX_TYPE_TEXT_OPERATION_TIMEOUT_S = 300.0
 _MAX_TYPE_TEXT_DELAY_S = 0.1
+_KEY_RELEASE_TIMEOUT_S = 5.0
 
 
 def detect_horizontal_pillarbox(img: PILImage.Image) -> tuple[int, int]:
@@ -396,10 +398,35 @@ class GlkvmClient:
         self.last_input_ts = time.time()
 
     async def key_tap(self, key: str, hold_s: float = 0.03) -> None:
-        await self.key_down(key)
-        if hold_s > 0:
-            await asyncio.sleep(hold_s)
-        await self.key_up(key)
+        press_attempted = False
+        cleanup_error: BaseException | None = None
+        cleanup_timed_out = False
+        try:
+            # A failed or cancelled press response can still mean the device
+            # received the event, so release once after every attempted press.
+            press_attempted = True
+            await self.key_down(key)
+            if hold_s > 0:
+                await asyncio.sleep(hold_s)
+        finally:
+            if press_attempted:
+                with anyio.move_on_after(
+                    _KEY_RELEASE_TIMEOUT_S, shield=True
+                ) as cleanup:
+                    try:
+                        await self.key_up(key)
+                    except BaseException as exc:
+                        cleanup_error = exc
+                cleanup_timed_out = cleanup.cancel_called
+
+        # A primary press/hold exception is already unwinding here; preserve it
+        # if cancellation or release failure happened during cleanup. On the
+        # success path, deliver outer cancellation after the shielded release.
+        await anyio.lowlevel.checkpoint_if_cancelled()
+        if cleanup_timed_out:
+            raise TimeoutError("key release request timed out")
+        if cleanup_error is not None:
+            raise cleanup_error
 
     async def key_combo(self, keys: list[str], hold_s: float = 0.06) -> None:
         """Press all keys (e.g. MetaLeft+KeyE), release in reverse."""

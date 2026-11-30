@@ -6,6 +6,25 @@ Original authorship and history remain in Git. See [fork stewardship](docs/FORK.
 
 ## Unreleased
 
+### 2026-11-30 — bounded input conveniences
+
+- Add strict 1..50 tap repetition for `key`; down/up actions accept only one.
+  Repeated tap and `click_text` failures stop immediately and report completed
+  inputs plus the uncertain current input. `click_text` supports 1..3 clicks
+  and returns bounding boxes for alternative OCR matches. Selectively adapt
+  these input conveniences from upstream commit `39ab476`, with fork-side
+  validation and outcome reporting.
+- Add optional `press_enter` to `type_text`, defaulting to false. Enter is sent
+  only after typing completes; an uncertain Enter result reports the completed
+  text separately and advises against replaying it. Existing typing limits and
+  echo suppression remain in effect.
+- Make `key_tap` attempt one bounded, cancellation-shielded release after a
+  successful or ambiguous press. Preserve the press failure if cleanup also
+  fails, and deliver cancellation after cleanup on the successful path.
+- Validate convenience counts before HID dispatch and preserve action-completed
+  results when post-action observation fails. No live KVM verification is
+  claimed.
+
 ### 2026-11-30 — screen metadata and input cleanup reliability
 
 - Default standalone screenshots and OCR images to a 1920-pixel maximum width;
