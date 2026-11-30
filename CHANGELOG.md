@@ -12,7 +12,7 @@ Original authorship and history remain in Git. See [fork stewardship](docs/FORK.
   client, with sentinel HTTP transport and mocked KVM/OCR behavior.
 - Add an offline blank-frame OCR smoke test for the bundled models and native
   dependencies.
-- Require Python 3.14 or later and run the offline unittests on Ubuntu and macOS
+- Require Python 3.14 or later and run the offline unittests on Ubuntu
   with Python 3.14; keep lint/type checks on Ubuntu Python 3.14 behind the
   existing `checks` status gate. The current lock has no Python 3.15 ONNX Runtime
   wheel.

@@ -9,9 +9,9 @@ existing pull requests first and keep each contribution focused.
 ## Development
 
 Use uv and Python 3.14 or later. The locked ONNX Runtime dependency has no
-Python 3.15 wheel, so CI explicitly selects Python 3.14. Lint and type checks
-run on Ubuntu; the offline unittest suite runs on Ubuntu and macOS. Each test
-job checks its selected interpreter despite the repository's local
+Python 3.15 wheel, so CI explicitly selects Python 3.14. Lint, type checks,
+and the offline unittest suite run on Ubuntu. The test job checks its
+selected interpreter despite the repository's local
 `.python-version` pin. From the checkout, the default local interpreter remains
 3.14:
 

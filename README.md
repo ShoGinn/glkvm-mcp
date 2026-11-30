@@ -128,9 +128,9 @@ automatically retried; inspect the target before trying again.
 
 Python 3.14 is pinned in `.python-version` for local development. The package
 requires Python 3.14 or later. The current locked ONNX Runtime dependency has
-no Python 3.15 wheel, so the CI matrix selects Python 3.14. Lint and type checks
-run on Ubuntu; the offline unittest suite runs on Ubuntu and macOS. The matrix
-explicitly selects and asserts each Python version.
+no Python 3.15 wheel, so CI selects Python 3.14. Lint, type checks, and the
+offline unittest suite run on Ubuntu. The test job explicitly selects and
+asserts the Python version.
 Sync and run the checks locally with:
 
 ```sh
