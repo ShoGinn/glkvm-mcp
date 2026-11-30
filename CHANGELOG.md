@@ -6,6 +6,16 @@ Original authorship and history remain in Git. See [fork stewardship](docs/FORK.
 
 ## Unreleased
 
+### 2026-11-30 — reliable native print pacing
+
+- Request kvmd's native slow-print mode and a minimum 30 ms event delay.
+  Size print chunks and total request budgets for paced key and modifier
+  events, rejecting over-budget requests before input.
+- A bounded kvmd 4.82 diagnostic in a disposable Windows text editor dropped
+  characters at the default native pace; a separate 24-character slow-mode
+  request rendered exactly. Automated tests verify the integrated request
+  flags and budgets; this is not broad hardware qualification.
+
 ### 2026-11-30 — bounded key-combo cleanup
 
 - Make `key_combo` attempt one reverse-order release for every attempted press,

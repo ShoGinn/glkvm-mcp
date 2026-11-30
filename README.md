@@ -118,6 +118,12 @@ Input (coordinates are target-screen pixels):
   drop unsupported characters and does not guarantee arbitrary Unicode
   rendering. Keyboard state is kvmd's last reported state and may not reflect
   a concurrent physical change.
+- Text printing always requests native `slow=true` pacing. Published GLKVM
+  firmware uses a fixed 30 ms event interval in this mode and ignores the
+  `delay` parameter. For implementations that honor it, the requested event
+  delay is at least 30 ms, even when `delay_ms=0`. The timing budget accounts
+  conservatively for modifier changes and composed characters; large requests
+  can reach the 300-second budget before the 9,000-character ceiling.
 - `click_at`, `click_text`, `scroll`, `key`, `key_combo`, and `type_text` accept `inspect_after="lines"|"text"|"diff"|"tree"` or `return_screenshot=true` to include a fresh post-action observation in the same call. When a follow-up capture fails, the result says the input completed and should not be repeated without checking the target. Cropped screenshots include their full-screen pixel origin.
 - `drag` makes one bounded, cancellation-shielded release request after the
   press has succeeded or has an uncertain outcome, including when a later

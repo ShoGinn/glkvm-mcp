@@ -212,19 +212,24 @@ class ClientReliabilityTests(unittest.IsolatedAsyncioTestCase):
 
         self.use_transport(handler)
         with patch.object(kvmd, "KEYMAP", "en-gb"):
-            await self.client.type_text("é" * 1_000, delay=0)
+            await self.client.type_text("é" * 800, delay=0)
 
         keymap_reads = [r for r in self.requests if r.url.path == "/api/hid/keymaps"]
         state_reads = [r for r in self.requests if r.url.path == "/api/hid"]
         prints = [r for r in self.requests if r.url.path == "/api/hid/print"]
         self.assertEqual(len(keymap_reads), 1)
         self.assertEqual(len(state_reads), 1)
-        self.assertEqual(len(prints), 2)
-        self.assertEqual([r.url.params["keymap"] for r in prints], ["en-gb", "en-gb"])
-        self.assertEqual([r.url.params["delay"] for r in prints], ["0", "0"])
-        self.assertEqual(
-            [r.content for r in prints], [("é" * 900).encode(), ("é" * 100).encode()]
-        )
+        self.assertGreater(len(prints), 1)
+        self.assertTrue(all(r.url.params["keymap"] == "en-gb" for r in prints))
+        self.assertTrue(all(r.url.params["delay"] == "0.03" for r in prints))
+        self.assertTrue(all(r.url.params["slow"] == "true" for r in prints))
+        self.assertEqual(b"".join(r.content for r in prints), ("é" * 800).encode())
+        for request in prints:
+            characters = len(request.content.decode("utf-8"))
+            self.assertLessEqual(characters, 900)
+            timeout = request.extensions["timeout"]["read"]
+            self.assertGreaterEqual(timeout, 5 + characters * 10 * 0.03)
+            self.assertLessEqual(timeout, 120)
 
     async def test_unset_keymap_uses_default_printer_without_keymap_parameter(
         self,
@@ -240,7 +245,16 @@ class ClientReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(self.requests[0].url.path, "/api/hid/print")
         self.assertNotIn("keymap", self.requests[0].url.params)
+        self.assertEqual(self.requests[0].url.params["slow"], "true")
         self.assertEqual(self.requests[0].content, "hé£".encode())
+
+    async def test_slow_print_budget_rejects_long_work_before_login(self) -> None:
+        with self.assertRaises(GlkvmError) as caught:
+            await self.client.type_text("x" * 1_000, delay=0)
+
+        self.assertEqual(caught.exception.category, "validation")
+        self.client.login.assert_not_awaited()
+        self.assertEqual(self.requests, [])
 
     async def test_unsupported_or_malformed_native_keymap_is_rejected_before_input(
         self,
@@ -429,7 +443,7 @@ class ClientReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.use_transport(handler)
         with patch.object(kvmd, "KEYMAP", "en-gb"):
             with self.assertRaises(InputOutcomeUnknown) as caught:
-                await self.client.type_text("x" * 1_000, delay=0)
+                await self.client.type_text("x" * 800, delay=0)
 
         self.assertEqual(caught.exception.category, "timeout")
         self.assertEqual(print_count, 2)
