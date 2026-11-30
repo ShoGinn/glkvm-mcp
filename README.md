@@ -95,10 +95,21 @@ Screen:
 
 Input (coordinates are target-screen pixels):
 
-- `click_at`, `click_text`, `move_mouse`, `mouse_relative`, `drag`, `scroll`; `click_text` also supports `near=[x,y]`, a named `anchor`, and `dx`/`dy` offsets
-- `key`, `key_combo`, `type_text` - keys are KeyboardEvent.code names, so `MetaLeft` opens the target's Start menu; `type_text` sends arbitrary Unicode and supports `echo_text=false` to omit the typed value from its result
+- `click_at`, `click_text`, `move_mouse`, `mouse_relative`, `drag`, `scroll`;
+  `click_text` also supports `near=[x,y]`, a named `anchor`, `dx`/`dy` offsets,
+  and `clicks=1..3`. Alternative OCR matches include their bounding boxes.
+- `key`, `key_combo`, `type_text` - keys are KeyboardEvent.code names, so
+  `MetaLeft` opens the target's Start menu; `key` can repeat taps 1–50 times
+  (down/up actions allow only one); `type_text` sends arbitrary Unicode,
+  supports `echo_text=false` to omit the typed value from its result, and
+  optionally taps Enter with `press_enter=true` after typing completes.
 - `click_at`, `click_text`, `scroll`, `key`, `key_combo`, and `type_text` accept `inspect_after="lines"|"text"|"diff"|"tree"` or `return_screenshot=true` to include a fresh post-action observation in the same call. When a follow-up capture fails, the result says the input completed and should not be repeated without checking the target. Cropped screenshots include their full-screen pixel origin.
-- `drag` makes one bounded, cancellation-shielded release request after the press has succeeded or has an uncertain outcome, including when a later movement is interrupted. If the KVM connection fails during cleanup, the tool cannot guarantee that the physical button was released.
+- `drag` makes one bounded, cancellation-shielded release request after the
+  press has succeeded or has an uncertain outcome, including when a later
+  movement is interrupted. `key_tap` uses the same bounded cleanup pattern
+  after a successful or ambiguous key press. A failed network cleanup cannot
+  guarantee that the physical input was released.
+- Repeated key taps and `click_text` clicks stop on the first failure and report completed inputs plus the uncertain current input; inspect the target before retrying. If typing completes but the optional Enter tap is uncertain, the result identifies the completed text separately and advises retrying Enter alone if needed.
 
 State and safety:
 

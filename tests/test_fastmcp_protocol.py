@@ -98,6 +98,20 @@ class FastMCPProtocolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(properties["mode"]["default"], "tree")
                 self.assertIs(properties["include_image"]["default"], True)
                 self.assertEqual(properties["max_width"]["default"], 1920)
+                key_schema = registered["key"].model_dump(by_alias=True)["inputSchema"]
+                self.assertEqual(key_schema["properties"]["repeat"]["default"], 1)
+                click_text_schema = registered["click_text"].model_dump(by_alias=True)[
+                    "inputSchema"
+                ]
+                self.assertEqual(
+                    click_text_schema["properties"]["clicks"]["default"], 1
+                )
+                type_text_schema = registered["type_text"].model_dump(by_alias=True)[
+                    "inputSchema"
+                ]
+                self.assertIs(
+                    type_text_schema["properties"]["press_enter"]["default"], False
+                )
 
                 result = await protocol.call_tool("screen_elements", {})
 
@@ -296,6 +310,260 @@ class FastMCPProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(secret_input, serialized)
         self.assertNotIn("private transport response body", serialized)
         type_text.assert_awaited_once_with(secret_input, 0.01)
+
+    async def test_key_repeat_reports_completed_and_uncertain_taps(self) -> None:
+        key_tap = AsyncMock(side_effect=[None, OSError("private transport detail")])
+        with patch.object(self.kvm, "key_tap", new=key_tap):
+            async with Client(server.mcp) as protocol:
+                result = await protocol.call_tool(
+                    "key", {"name": "ArrowDown", "repeat": 4}, raise_on_error=False
+                )
+
+        structured = _structured_content(result)
+        text_payload, serialized = _json_content(result)
+        self.assertEqual(text_payload, structured)
+        self.assertTrue(result.is_error)
+        self.assertEqual(structured["status"], "partial")
+        self.assertEqual(structured["completed_taps"], 1)
+        self.assertEqual(structured["requested_taps"], 4)
+        self.assertTrue(structured["current_tap_uncertain"])
+        self.assertNotIn("private transport detail", serialized)
+        self.assertEqual(key_tap.await_count, 2)
+
+    async def test_invalid_key_repeat_is_rejected_before_hid(self) -> None:
+        key_tap = AsyncMock()
+        key_down = AsyncMock()
+        key_up = AsyncMock()
+        with (
+            patch.object(self.kvm, "key_tap", new=key_tap),
+            patch.object(self.kvm, "key_down", new=key_down),
+            patch.object(self.kvm, "key_up", new=key_up),
+        ):
+            async with Client(server.mcp) as protocol:
+                too_many = await protocol.call_tool(
+                    "key", {"name": "KeyA", "repeat": 51}, raise_on_error=False
+                )
+                repeated_down = await protocol.call_tool(
+                    "key",
+                    {"name": "KeyA", "action": "down", "repeat": 2},
+                    raise_on_error=False,
+                )
+
+        self.assertTrue(too_many.is_error)
+        self.assertTrue(repeated_down.is_error)
+        key_tap.assert_not_awaited()
+        key_down.assert_not_awaited()
+        key_up.assert_not_awaited()
+
+    async def test_click_text_returns_alternative_boxes_and_click_count(self) -> None:
+        frame = _frame(100, 100)
+        matches = [
+            {
+                "id": "target-1",
+                "text": "Open",
+                "bbox": [10, 10, 20, 8],
+                "center": [20, 14],
+                "level": "word",
+            },
+            {
+                "id": "target-2",
+                "text": "Open settings",
+                "bbox": [10, 30, 40, 8],
+                "center": [30, 34],
+                "level": "word",
+            },
+        ]
+        mouse_click = AsyncMock()
+        with (
+            patch.object(
+                server,
+                "_snap",
+                new=AsyncMock(return_value=(frame, {"frame_sha": "click-text"})),
+            ),
+            patch.object(server, "_tree_for", return_value=({}, False)),
+            patch.object(server, "find_text", return_value=matches),
+            patch.object(
+                self.kvm, "interference_check", new=AsyncMock(return_value={})
+            ),
+            patch.object(self.kvm, "mouse_click", new=mouse_click),
+        ):
+            async with Client(server.mcp) as protocol:
+                result = await protocol.call_tool(
+                    "click_text", {"query": "Open", "clicks": 2}
+                )
+
+        structured = _structured_content(result)
+        self.assertFalse(result.is_error)
+        self.assertEqual(structured["clicks"], 2)
+        self.assertEqual(structured["alternatives"][0]["bbox"], [10, 30, 40, 8])
+        self.assertEqual(mouse_click.await_count, 2)
+
+    async def test_invalid_click_text_count_is_rejected_before_observation_or_hid(
+        self,
+    ) -> None:
+        snap = AsyncMock()
+        mouse_click = AsyncMock()
+        with (
+            patch.object(server, "_snap", new=snap),
+            patch.object(self.kvm, "mouse_click", new=mouse_click),
+        ):
+            async with Client(server.mcp) as protocol:
+                result = await protocol.call_tool(
+                    "click_text", {"query": "Open", "clicks": 4}, raise_on_error=False
+                )
+
+        self.assertTrue(result.is_error)
+        self.assertEqual(_structured_content(result)["status"], "rejected")
+        snap.assert_not_awaited()
+        mouse_click.assert_not_awaited()
+
+    async def test_click_text_later_failure_reports_partial_input(self) -> None:
+        frame = _frame(100, 100)
+        match = {
+            "id": "target-1",
+            "text": "Open",
+            "bbox": [10, 10, 20, 8],
+            "center": [20, 14],
+            "level": "word",
+        }
+        mouse_click = AsyncMock(side_effect=[None, OSError("private transport detail")])
+        with (
+            patch.object(
+                server,
+                "_snap",
+                new=AsyncMock(return_value=(frame, {"frame_sha": "click-partial"})),
+            ),
+            patch.object(server, "_tree_for", return_value=({}, False)),
+            patch.object(server, "find_text", return_value=[match]),
+            patch.object(
+                self.kvm, "interference_check", new=AsyncMock(return_value={})
+            ),
+            patch.object(self.kvm, "mouse_click", new=mouse_click),
+        ):
+            async with Client(server.mcp) as protocol:
+                result = await protocol.call_tool(
+                    "click_text",
+                    {"query": "Open", "clicks": 3},
+                    raise_on_error=False,
+                )
+
+        structured = _structured_content(result)
+        text_payload, serialized = _json_content(result)
+        self.assertEqual(text_payload, structured)
+        self.assertTrue(result.is_error)
+        self.assertEqual(structured["status"], "partial")
+        self.assertEqual(structured["completed_clicks"], 1)
+        self.assertEqual(structured["requested_clicks"], 3)
+        self.assertTrue(structured["current_click_uncertain"])
+        self.assertNotIn("private transport detail", serialized)
+        self.assertEqual(mouse_click.await_count, 2)
+
+    async def test_enter_failure_reports_typing_complete_without_echo_when_suppressed(
+        self,
+    ) -> None:
+        secret_input = "private command"
+        key_tap = AsyncMock(side_effect=OSError("private transport detail"))
+        with (
+            patch.object(self.kvm, "type_text", new=AsyncMock()) as type_text,
+            patch.object(self.kvm, "key_tap", new=key_tap),
+        ):
+            async with Client(server.mcp) as protocol:
+                result = await protocol.call_tool(
+                    "type_text",
+                    {"text": secret_input, "echo_text": False, "press_enter": True},
+                    raise_on_error=False,
+                )
+
+        structured = _structured_content(result)
+        text_payload, serialized = _json_content(result)
+        self.assertEqual(text_payload, structured)
+        self.assertTrue(result.is_error)
+        self.assertEqual(structured["typing_complete"], True)
+        self.assertEqual(structured["characters_typed"], len(secret_input))
+        self.assertEqual(structured["enter_status"], "uncertain")
+        self.assertNotIn("typed", structured)
+        self.assertNotIn(secret_input, serialized)
+        self.assertNotIn("private transport detail", serialized)
+        self.assertIn("without resending the text", structured["error"])
+        type_text.assert_awaited_once_with(secret_input, 0.01)
+        key_tap.assert_awaited_once_with("Enter")
+
+    async def test_successful_enter_observation_failure_still_reports_input_complete(
+        self,
+    ) -> None:
+        events: list[str] = []
+
+        async def type_text(_text: str, _delay: float) -> None:
+            events.append("text")
+
+        async def key_tap(key: str) -> None:
+            events.append(f"key:{key}")
+
+        with (
+            patch.object(self.kvm, "type_text", new=type_text),
+            patch.object(self.kvm, "key_tap", new=key_tap),
+            patch.object(
+                server,
+                "_snap",
+                new=AsyncMock(side_effect=OSError("private capture detail")),
+            ),
+        ):
+            async with Client(server.mcp) as protocol:
+                result = await protocol.call_tool(
+                    "type_text",
+                    {"text": "command", "press_enter": True, "inspect_after": "lines"},
+                )
+
+        structured = _structured_content(result)
+        text_payload, serialized = _json_content(result)
+        self.assertEqual(text_payload, structured)
+        self.assertFalse(result.is_error)
+        self.assertEqual(structured["typed"], "command")
+        self.assertTrue(structured["press_enter"])
+        self.assertEqual(
+            structured["observation_error"]["status"],
+            "action_completed_observation_failed",
+        )
+        self.assertNotIn("private capture detail", serialized)
+        self.assertEqual(events, ["text", "key:Enter"])
+
+    async def test_invalid_press_enter_type_is_rejected_before_hid(self) -> None:
+        type_text = AsyncMock()
+        key_tap = AsyncMock()
+        with (
+            patch.object(self.kvm, "type_text", new=type_text),
+            patch.object(self.kvm, "key_tap", new=key_tap),
+        ):
+            async with Client(server.mcp) as protocol:
+                result = await protocol.call_tool(
+                    "type_text",
+                    {"text": "command", "press_enter": "true"},
+                    raise_on_error=False,
+                )
+
+        self.assertTrue(result.is_error)
+        type_text.assert_not_awaited()
+        key_tap.assert_not_awaited()
+
+    async def test_uncertain_typing_does_not_send_enter(self) -> None:
+        with (
+            patch.object(
+                self.kvm,
+                "type_text",
+                new=AsyncMock(side_effect=kvmd.InputOutcomeUnknown(category="timeout")),
+            ) as type_text,
+            patch.object(self.kvm, "key_tap", new=AsyncMock()) as key_tap,
+        ):
+            async with Client(server.mcp) as protocol:
+                result = await protocol.call_tool(
+                    "type_text",
+                    {"text": "maybe typed", "press_enter": True},
+                    raise_on_error=False,
+                )
+
+        self.assertTrue(result.is_error)
+        type_text.assert_awaited_once()
+        key_tap.assert_not_awaited()
 
     async def test_invalid_region_is_rejected_before_key_dispatch(self) -> None:
         with (

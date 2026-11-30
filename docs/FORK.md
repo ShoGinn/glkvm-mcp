@@ -28,6 +28,11 @@ preserving the fork's image-plus-JSON response and bounded text-only
 `observe_screen` contract. These commits are not merged as complete upstream
 changes: automatic EDID actions, jiggler controls, alternate keyboard-layout
 typing, and scrollback reading remain outside this integration.
+This follow-up also adapts the key-repeat, repeated `click_text`, alternative
+match-box, and optional Enter-after-typing patterns present in the inspected
+upstream source at `39ab476`, while preserving strict fork-side bounds, Unicode
+typing, echo suppression, and uncertainty reporting. It does not claim upstream
+acceptance or hardware verification.
 The upstream baseline for the fork's original changes remains `5428b80`.
 
 Dependabot is configured for weekly uv dependency and GitHub Actions updates.

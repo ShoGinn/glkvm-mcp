@@ -26,7 +26,7 @@ from fastmcp.tools.base import ToolResult
 from fastmcp.utilities.types import Image
 from mcp.types import TextContent
 from PIL import Image as PILImage
-from pydantic import StrictInt
+from pydantic import StrictBool, StrictInt
 
 from .kvmd import GlkvmClient, GlkvmError, InputOutcomeUnknown, safe_error_details
 from .vision import (
@@ -220,6 +220,28 @@ def _structured_error(payload: dict[str, Any]) -> ToolResult:
     return ToolResult(
         content=[TextContent(text=text)], structured_content=payload, is_error=True
     )
+
+
+def _repeated_input_failure(
+    kind: str,
+    completed: int,
+    requested: int,
+    exc: Exception,
+) -> dict[str, Any]:
+    """Describe a failed repeated input without implying it had no effect."""
+    plural = {"tap": "taps", "click": "clicks"}[kind]
+    return {
+        "ok": False,
+        "status": "partial" if completed else "uncertain",
+        "error": (
+            f"{kind} {completed + 1} may have reached the target; "
+            f"{completed} of {requested} completed. Inspect before retrying."
+        ),
+        f"completed_{plural}": completed,
+        f"requested_{plural}": requested,
+        f"current_{kind}_uncertain": True,
+        "failure": safe_error_details(exc),
+    }
 
 
 def _observation_payload(
@@ -1083,13 +1105,19 @@ async def click_text(
     inspect_after: Literal["none", "lines", "diff", "text", "tree"] = "none",
     return_screenshot: bool = False,
     settle_ms: int = 250,
+    clicks: StrictInt = 1,
 ) -> Any:
     """OCR the live screen and click the text matching query.
 
     Matches words and lines (case-insensitive substring unless exact=True);
     nth picks among multiple matches (default first at top-left). Returns the
-    matched text and bbox. Requires a positive match to move - never guesses
-    coordinates."""
+    matched text and bbox. Set clicks=2 or 3 for repeated clicks; alternatives
+    include their boxes for inspection. Requires a positive match to move -
+    never guesses coordinates."""
+    if type(clicks) is not int or not 1 <= clicks <= 3:
+        return _structured_error(
+            {"ok": False, "status": "rejected", "error": "clicks must be 1..3"}
+        )
     if len(query) > 512:
         return _structured_error(
             {"ok": False, "error": "query exceeds the 512 character limit"}
@@ -1120,12 +1148,35 @@ async def click_text(
         m["bbox"], anchor, dx, dy, frame_w=img.width, frame_h=img.height
     )
     foreign = await client.interference_check()
-    await client.mouse_click(cx, cy, button)
+    completed = 0
+    for i in range(clicks):
+        if i:
+            await asyncio.sleep(0.06)
+        try:
+            await client.mouse_click(cx, cy, button)
+        except Exception as exc:
+            failure = _repeated_input_failure("click", completed, clicks, exc)
+            failure.update(
+                {
+                    "clicked": [round(cx), round(cy)],
+                    "target": m,
+                    "alternatives": [
+                        {"id": n["id"], "text": n["text"], "bbox": n["bbox"]}
+                        for n in matches[1:8]
+                    ],
+                    "button": button,
+                }
+            )
+            return _structured_error(failure)
+        completed += 1
     result = {
         "ok": True,
         "clicked": [round(cx), round(cy)],
         "target": m,
-        "alternatives": [{"id": n["id"], "text": n["text"]} for n in matches[1:8]],
+        "alternatives": [
+            {"id": n["id"], "text": n["text"], "bbox": n["bbox"]} for n in matches[1:8]
+        ],
+        "clicks": clicks,
         "anchor": anchor,
         "interference": foreign,
     }
@@ -1272,20 +1323,52 @@ async def key(
     return_screenshot: bool = False,
     settle_ms: int = 250,
     region: list[int] | None = None,
+    repeat: StrictInt = 1,
 ) -> Any:
     """Send a keyboard key by KeyboardEvent.code name (MetaLeft, KeyA, Enter, F5,
     Escape, Numpad1, Space, ArrowLeft, ControlLeft, ShiftLeft, AltLeft, ...).
 
-    MetaLeft tap opens the Start menu. Use key_combo for chorded shortcuts."""
+    MetaLeft tap opens the Start menu. Set repeat=2..50 to send repeated taps;
+    down/up actions require repeat=1. Use key_combo for chorded shortcuts."""
+    if action not in ("tap", "down", "up"):
+        return _structured_error(
+            {"ok": False, "status": "rejected", "error": "unsupported key action"}
+        )
+    if type(repeat) is not int or not 1 <= repeat <= 50:
+        return _structured_error(
+            {"ok": False, "status": "rejected", "error": "repeat must be 1..50"}
+        )
+    if action != "tap" and repeat != 1:
+        return _structured_error(
+            {
+                "ok": False,
+                "status": "rejected",
+                "error": "repeat must be 1 for down/up actions",
+            }
+        )
     await _prepare_action(inspect_after, region)
     if action == "tap":
-        await client.key_tap(name)
+        completed = 0
+        for i in range(repeat):
+            if i:
+                await asyncio.sleep(0.02)
+            try:
+                await client.key_tap(name)
+            except Exception as exc:
+                failure = _repeated_input_failure("tap", completed, repeat, exc)
+                failure["key"] = name
+                failure["action"] = action
+                return _structured_error(failure)
+            completed += 1
     elif action == "down":
         await client.key_down(name)
     else:
         await client.key_up(name)
+    result = {"ok": True, "key": name, "action": action}
+    if action == "tap" and repeat > 1:
+        result["repeat"] = repeat
     return await _with_post_action(
-        {"ok": True, "key": name, "action": action},
+        result,
         inspect_after=inspect_after,
         return_screenshot=return_screenshot,
         settle_ms=settle_ms,
@@ -1324,11 +1407,21 @@ async def type_text(
     return_screenshot: bool = False,
     settle_ms: int = 250,
     region: list[int] | None = None,
+    press_enter: StrictBool = False,
 ) -> Any:
     """Type unicode text on the target via kvmd's keysym printer (server-side
     layout translation). Click a text field first. Set echo_text=False to omit
     the typed value from the result; tool arguments may still be logged, so this
-    is not a secret-safe input channel."""
+    is not a secret-safe input channel. Set press_enter=True to tap Enter after
+    typing has completed."""
+    if type(press_enter) is not bool:
+        return _structured_error(
+            {
+                "ok": False,
+                "status": "rejected",
+                "error": "press_enter must be a boolean",
+            }
+        )
     try:
         await _prepare_action(inspect_after, region)
     except Exception as exc:
@@ -1376,10 +1469,33 @@ async def type_text(
                 "failure": safe_error_details(exc),
             }
         )
+    if press_enter:
+        try:
+            await client.key_tap("Enter")
+        except Exception as exc:
+            result = {
+                "ok": False,
+                "status": "partial",
+                "typing_complete": True,
+                "characters_typed": len(text),
+                "press_enter": True,
+                "enter_status": "uncertain",
+                "error": (
+                    "text was typed successfully, but Enter may or may not have "
+                    "been pressed; inspect the target and send Enter separately "
+                    "if needed, without resending the text"
+                ),
+                "failure": safe_error_details(exc),
+            }
+            if echo_text:
+                result["typed"] = text
+            return _structured_error(result)
     if echo_text:
         result = {"ok": True, "typed": text}
     else:
         result = {"ok": True, "characters_typed": len(text)}
+    if press_enter:
+        result["press_enter"] = True
     return await _with_post_action(
         result,
         inspect_after=inspect_after,
