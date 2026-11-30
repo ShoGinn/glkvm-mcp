@@ -4,9 +4,21 @@ This is the [ShoGinn fork](https://github.com/ShoGinn/glkvm-mcp) of
 [GlassOnTin/glkvm-mcp](https://github.com/GlassOnTin/glkvm-mcp). The original
 implementation and hardware calibration come from upstream. Fork changes add
 bounded text observations, authentication recovery, input reliability, and
-local quality checks. See [fork stewardship](docs/FORK.md), the
+local quality checks. On 2026-11-30, this fork selectively adapted screen
+inspection, active-display calibration, and read-only video status work from
+upstream commits [`39ab476`](https://github.com/GlassOnTin/glkvm-mcp/commit/39ab47617ebe69301b001d5b073cba3eb7fdee58)
+and [`ca11a6f`](https://github.com/GlassOnTin/glkvm-mcp/commit/ca11a6f814c412fe3236b13569b5cc4cc604d15b),
+with fork-specific safety and output limits. See [fork stewardship](docs/FORK.md), the
 [changelog](CHANGELOG.md), [contributing](CONTRIBUTING.md), and
 [security guidance](SECURITY.md).
+
+The repository includes a Dependabot config for weekly uv and GitHub Actions
+updates on Monday at 09:00 Eastern. It groups minor and patch updates and caps
+open pull requests at five per ecosystem. This config starts working after it is
+merged to the default branch and Dependabot version updates are enabled in the
+GitHub fork's settings. Updates require review and CI; automatic merging is not
+enabled. Dependabot updates dependencies only and does not synchronize source
+from upstream.
 
 MCP server for the GLKVM KVM session: accurate mouse, complete keyboard, OCR element tree, human-interference detection. It drives a GL.iNet GLKVM (PiKVM kvmd fork) over its HTTPS API, with no agent installed on the target; the main control path uses USB HID and HDMI capture; optional MSD tools also expose USB storage.
 
@@ -71,19 +83,21 @@ Screen:
 
 - `screenshot` - live frame as an image, content-sized to taste
 - `observe_screen` - fresh capture summarized as bounded OCR text, with native-pixel boxes, confidence estimates, capture receipt time, frame hash, and OCR cache metadata; it returns one JSON text block and no image/resource blocks. `line_selection="bottom"` selects the last screen lines for terminal prompts. `save_frame=true` stores a unique read-only PNG locally and returns its absolute path, byte count, hash, and provenance.
-- `screen_elements` - OCR of the current frame into a JSON tree (blocks, lines, words, optional letters) with pixel bounding boxes
+- `screen_elements` - defaults to the existing OCR tree and image; optional `mode="lines"|"text"|"find"|"diff"` returns compact OCR, and `region=[x,y,width,height]` crops OCR while preserving full-screen coordinates. Text output is capped at 100 lines and 32,768 serialized characters.
 - `snapshot_info` - display resolution and a frame hash to test freshness
+- `video_state` - read HDMI signal, source resolution, and capture rate
 
 Input (coordinates are target-screen pixels):
 
-- `click_at`, `click_text`, `move_mouse`, `mouse_relative`, `drag`, `scroll`
+- `click_at`, `click_text`, `move_mouse`, `mouse_relative`, `drag`, `scroll`; `click_text` also supports `near=[x,y]`, a named `anchor`, and `dx`/`dy` offsets
 - `key`, `key_combo`, `type_text` - keys are KeyboardEvent.code names, so `MetaLeft` opens the target's Start menu; `type_text` sends arbitrary Unicode and supports `echo_text=false` to omit the typed value from its result
+- `click_at`, `click_text`, `scroll`, `key`, `key_combo`, and `type_text` accept `inspect_after="lines"|"text"|"diff"|"tree"` or `return_screenshot=true` to include a fresh post-action observation in the same call. When a follow-up capture fails, the result says the input completed and should not be repeated without checking the target. Cropped screenshots include their full-screen pixel origin.
 
 State and safety:
 
 - `human_activity` - warns when input the tool did not produce is happening (keyboard/mouse inactivity counter, or screen motion as fallback)
 - `refresh_auth` - forces a new KVM login and returns only success or a sanitized failure category
-- `kvmd_api` - raw GET/POST passthrough for anything the driver does not wrap
+- `kvmd_api` - raw GET/POST passthrough for anything the driver does not wrap; use `as_json=true` for endpoints that require a JSON request body
 
 `observe_screen` always requests a new KVM frame, even when its OCR result is
 reused for identical pixels. `line_selection="top"` is the default. Selecting
@@ -137,7 +151,7 @@ The `msd_*` tools use the KVM's emulated USB mass-storage drive: push wraps file
 
 ## Accuracy notes
 
-Absolute mouse mapping was measured at 1px error on 2560x1440 firmware. GL maps only the middle 90% of the screen width to the axis range; the constants live in `glkvm_mcp/kvmd.py` and are fractions of the frame size, so other resolutions need a re-measure. OCR boxes are pixel-accurate for line boxes, a few px for word boxes.
+Absolute mouse mapping is recalibrated from a fresh frame before absolute-coordinate input. It detects symmetric black side bars and maps the HID range across the remaining active width. Uniformly dark frames, very wide margins, and ambiguous/asymmetric bars use the full frame width; dark or low-contrast layouts can therefore need visual verification. The detector is a heuristic, not a universal calibration guarantee. OCR boxes are pixel-accurate for line boxes and a few pixels for word boxes.
 
 The upstream README reports live verification of keyboard (keys, combos, Unicode typing over `/api/hid/print`), mouse absolute/relative/wheel/drag, caps-lock LED echo probe, snapshot, OCR tree, MSD push/pull byte-exact roundtrip. Upstream lists these as not exercised live: `msd_connect`/`msd_disconnect` attach/detach (deliberately - it injects a USB-drive event into the session in use), horizontal wheel direction, and `human_activity` against a genuinely concurrent human operator.
 

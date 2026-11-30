@@ -12,10 +12,8 @@
 #   video    GET  /streamer/snapshot                                 live JPEG of target display
 #   state    GET  /api/hid, GET /api/hid/inactivity
 #
-# Absolute-mouse calibration at 2560x1440 (measured, +-1px):
-#   x_px = 0.05*W + 0.90*W*(v_x+32768)/65535   (GL firmware maps only the middle 90% width)
-#   y_px = 1.00*H*(v_y+32768)/65535            (full height)
-#   inverse: v_x = (x_px-0.05*W)*65535/(0.90*W)-32768 ; v_y = y_px*65535/H-32768
+# Absolute-mouse calibration maps the HID range across the active desktop.
+# Letterboxed HDMI sources need their active bounds detected from a fresh frame.
 
 from __future__ import annotations
 
@@ -38,9 +36,9 @@ BASE = os.environ.get("GLKVM_BASE", f"https://{HOST}")
 
 _TOKEN_FILE = os.path.expanduser(f"~/.cache/glkvm-mcp/{HOST}.token.json")
 
-# Empirical GL absolute-mouse mapping constants (fractions of frame size).
-_X_OFF_FRAC = 0.05
-_X_SPAN_FRAC = 0.90
+# HDMI black level and JPEG chroma tolerance used for pillarbox detection.
+_PILLARBOX_BLACK_MAX = 22
+_PILLARBOX_CHROMA_SPREAD_MAX = 8
 _DEFAULT_OPERATION_TIMEOUT_S = 30.0
 _MAX_OPERATION_TIMEOUT_S = 120.0
 _CONNECT_TIMEOUT_S = 5.0
@@ -49,19 +47,75 @@ _MAX_TYPE_TEXT_OPERATION_TIMEOUT_S = 300.0
 _MAX_TYPE_TEXT_DELAY_S = 0.1
 
 
-def v_from_px_x(x: float, w: int) -> int:
+def detect_horizontal_pillarbox(img: PILImage.Image) -> tuple[int, int]:
+    """Detect symmetric horizontal bars; ambiguous/dark frames use full width."""
+    import numpy as np
+
+    w, h = img.size
+    if w < 64 or h < 64:
+        return (0, w)
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    # Sample horizontal rows across the image to avoid mistaking a single dark
+    # patch for side bars. A fully black (or uniformly dark) frame is ambiguous,
+    # so retain full-width coordinates instead of inventing a 20% crop.
+    ys = [min(h - 1, int((i + 0.5) * h / 16)) for i in range(16)]
+    rows = np.asarray(rgb, dtype=np.int16)[ys, :, :3]
+    brightest = rows.max(axis=2)
+    spread = rows.max(axis=2) - rows.min(axis=2)
+    black = (
+        (brightest <= _PILLARBOX_BLACK_MAX) & (spread <= _PILLARBOX_CHROMA_SPREAD_MAX)
+    ).all(axis=0)
+    center = rows[:, int(w * 0.2) : int(w * 0.8), :]
+    if center.size == 0 or int(center.max()) <= _PILLARBOX_BLACK_MAX:
+        return (0, w)
+    max_margin = int(w * 0.2)
+    left = 0
+    while left < max_margin and bool(black[left]):
+        left += 1
+    right = 0
+    while right < max_margin and bool(black[w - 1 - right]):
+        right += 1
+    min_margin = max(8, int(w * 0.02))
+    tolerance = max(6, int(w * 0.005))
+    if (
+        min_margin <= left < max_margin
+        and min_margin <= right < max_margin
+        and abs(left - right) <= tolerance
+    ):
+        margin = min(left, right)
+        active_width = w - 2 * margin
+        if active_width > w // 2:
+            return (margin, active_width)
+    return (0, w)
+
+
+def v_from_px_x(
+    x: float,
+    w: int,
+    active_left_px: int = 0,
+    active_width_px: int | None = None,
+) -> int:
+    span = max(1, active_width_px if active_width_px is not None else w)
     return max(
         -32768,
-        min(32767, round((x - _X_OFF_FRAC * w) * 65535 / (_X_SPAN_FRAC * w)) - 32768),
+        min(32767, round((x - active_left_px) * 65535 / span) - 32768),
     )
 
 
 def v_from_px_y(y: float, h: int) -> int:
-    return max(-32768, min(32767, round(y * 65535 / h) - 32768))
+    return max(-32768, min(32767, round(y * 65535 / max(1, h)) - 32768))
 
 
-def px_from_v(vx: int, vy: int, w: int, h: int) -> tuple[float, float]:
-    x = _X_OFF_FRAC * w + _X_SPAN_FRAC * w * (vx + 32768) / 65535
+def px_from_v(
+    vx: int,
+    vy: int,
+    w: int,
+    h: int,
+    active_left_px: int = 0,
+    active_width_px: int | None = None,
+) -> tuple[float, float]:
+    span = max(1, active_width_px if active_width_px is not None else w)
+    x = active_left_px + span * (vx + 32768) / 65535
     y = h * (vy + 32768) / 65535
     return (x, y)
 
@@ -112,6 +166,9 @@ class GlkvmClient:
         self._login_lock = asyncio.Lock()
         self._w = 2560
         self._h = 1440
+        self._active_left_px = 0
+        self._active_width_px = 2560
+        self._geometry_initialized = False
         self.last_input_ts = 0.0  # time of last HID event WE sent
         self._motion_ref: tuple[float, list[float]] | None = None
 
@@ -208,6 +265,7 @@ class GlkvmClient:
         *,
         query: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
         raw_content: bytes | None = None,
         _retry: bool = True,
         timeout_s: float | None = None,
@@ -219,6 +277,8 @@ class GlkvmClient:
         kw: dict[str, Any] = {}
         if data is not None:
             kw["data"] = data
+        if json_body is not None:
+            kw["json"] = json_body
         if raw_content is not None:
             kw["content"] = raw_content
         operation_timeout = min(
@@ -257,6 +317,7 @@ class GlkvmClient:
                 path,
                 query=query,
                 data=data,
+                json_body=json_body,
                 raw_content=raw_content,
                 _retry=False,
                 timeout_s=timeout_s,
@@ -276,6 +337,7 @@ class GlkvmClient:
                 path,
                 query=query,
                 data=data,
+                json_body=json_body,
                 raw_content=raw_content,
                 _retry=False,
                 timeout_s=timeout_s,
@@ -405,7 +467,8 @@ class GlkvmClient:
     # -- mouse ---------------------------------------------------------------
 
     async def mouse_move(self, x: float, y: float) -> tuple[int, int]:
-        vx, vy = v_from_px_x(x, self._w), v_from_px_y(y, self._h)
+        vx = v_from_px_x(x, self._w, self._active_left_px, self._active_width_px)
+        vy = v_from_px_y(y, self._h)
         await self.post_ok(
             "/api/hid/events/send_mouse_move", query={"to_x": vx, "to_y": vy}
         )
@@ -557,14 +620,58 @@ class GlkvmClient:
         r = await self.request("GET", "/streamer/snapshot")
         img = PILImage.open(io.BytesIO(r.content))
         img.load()
-        if (img.width, img.height) != (self._w, self._h):
-            self._w, self._h = img.width, img.height
+        self._update_frame_geometry(img)
         sha = hashlib.sha256(r.content).hexdigest()[:12]
         return (img, sha)
 
     @property
     def resolution(self) -> tuple[int, int]:
         return (self._w, self._h)
+
+    @property
+    def active_bounds(self) -> tuple[int, int]:
+        return (self._active_left_px, self._active_width_px)
+
+    @property
+    def geometry_initialized(self) -> bool:
+        return self._geometry_initialized
+
+    def _update_frame_geometry(self, img: PILImage.Image) -> None:
+        changed_resolution = (img.width, img.height) != (self._w, self._h)
+        left, active_width = detect_horizontal_pillarbox(img)
+        if (
+            not changed_resolution
+            and self._geometry_initialized
+            and abs(left - self._active_left_px) <= 2
+            and abs(active_width - self._active_width_px) <= 4
+        ):
+            return
+        # Re-detect on every new resolution so old calibration cannot leak into
+        # a changed capture mode. At startup the first fresh frame initializes
+        # both resolution and active desktop bounds.
+        self._w, self._h = img.width, img.height
+        self._active_left_px = left
+        self._active_width_px = active_width
+        self._geometry_initialized = True
+
+    async def video_state(self) -> dict[str, Any]:
+        """Read HDMI signal and capture details without changing device state."""
+        result = await self.get_json("/api/streamer")
+        root = result.get("result", {}) if isinstance(result, dict) else {}
+        streamer = root.get("streamer", {}) if isinstance(root, dict) else {}
+        if not isinstance(streamer, dict):
+            streamer = {}
+        hdmi = streamer.get("hdmi", {})
+        source = streamer.get("source", {})
+        if not isinstance(hdmi, dict):
+            hdmi = {}
+        if not isinstance(source, dict):
+            source = {}
+        return {
+            "signal": hdmi.get("signal"),
+            "resolution": source.get("real_resolution"),
+            "fps": source.get("captured_fps"),
+        }
 
     # -- state / activity --------------------------------------------------------
 

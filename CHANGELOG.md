@@ -6,6 +6,20 @@ Original authorship and history remain in Git. See [fork stewardship](docs/FORK.
 
 ## Unreleased
 
+### 2026-11-30 — upstream inspection and calibration improvements
+
+- Selectively adapt OCR modes, region cropping with full-screen coordinates,
+  click anchors, and post-action inspection from upstream commits `39ab476`
+  and `ca11a6f`; retain the fork's existing bounded `observe_screen` contract.
+- Detect symmetric side bars from fresh frames for absolute mouse calibration;
+  ambiguous dark frames and capped margins conservatively use full-frame width.
+- Add read-only video status and JSON-body support to the raw API helper.
+- Add weekly Dependabot configuration for uv and GitHub Actions with grouped
+  minor/patch updates and no automatic merging. On GitHub forks, version updates
+  must also be enabled in repository settings after this config reaches default.
+- Bound inspection results and preserve the action-completed status when a
+  follow-up observation fails. No hardware verification is claimed.
+
 ### 2026-10-22 — documentation and fork stewardship
 
 - Identify upstream and fork provenance; document contribution, synchronization,

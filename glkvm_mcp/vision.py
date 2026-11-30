@@ -141,13 +141,20 @@ def build_tree(
     ocr_ms: float,
     letters: bool = False,
     min_score: float = 0.45,
+    offset_x: int = 0,
+    offset_y: int = 0,
+    region: list[int] | None = None,
 ) -> OcrTree:
-    """OCR results -> blocks/lines/words(/letters) tree with screen-px bboxes."""
+    """OCR results -> blocks/lines/words(/letters) with full-screen pixel boxes."""
     lines: list[dict[str, Any]] = []
     for quad, text, score in res:
         if score < min_score or not text.strip():
             continue
         x0, y0, x1, y1 = quad_to_bbox(quad)
+        x0 += offset_x
+        x1 += offset_x
+        y0 += offset_y
+        y1 += offset_y
         lines.append(
             {
                 "i": len(lines),
@@ -238,14 +245,17 @@ def build_tree(
                 ln["words"] = words
             bl["lines"].append(ln)
         out_blocks.append(bl)
+    frame: dict[str, Any] = {
+        "w": w,
+        "h": h,
+        "sha12": sha,
+        "ocr_ts": round(ts, 3),
+        "ocr_ms": round(ocr_ms, 1),
+    }
+    if region is not None:
+        frame["region"] = region
     return {
-        "frame": {
-            "w": w,
-            "h": h,
-            "sha12": sha,
-            "ocr_ts": round(ts, 3),
-            "ocr_ms": round(ocr_ms, 1),
-        },
+        "frame": frame,
         "counts": {
             "blocks": len(out_blocks),
             "lines": sum(len(b["lines"]) for b in out_blocks),
@@ -283,19 +293,141 @@ def flatten(tree: dict) -> list[dict]:
     return nodes
 
 
-def find_text(tree: dict, query: str, nth: int = 0, exact: bool = False) -> list[dict]:
-    q = query.casefold().strip()
+def extract_lines(tree: dict) -> list[dict[str, Any]]:
+    """Return compact clickable line records without word-level expansion."""
+    lines: list[dict[str, Any]] = []
+    for block in tree.get("blocks", []):
+        for line in block.get("lines", []):
+            x, y, width, height = line["bbox"]
+            lines.append(
+                {
+                    "id": line["id"],
+                    "text": line["text"],
+                    "score": line["score"],
+                    "bbox": line["bbox"],
+                    "center": [round(x + width / 2), round(y + height / 2)],
+                }
+            )
+    return lines
+
+
+def extract_text_rows(tree: dict) -> list[str]:
+    """Merge OCR fragments on a row and return top-to-bottom text."""
+    raw = extract_lines(tree)
+    raw.sort(key=lambda line: (line["center"][1], line["bbox"][0]))
+    rows: list[list[dict[str, Any]]] = []
+    for line in raw:
+        if rows:
+            previous = rows[-1][-1]
+            max_height = max(previous["bbox"][3], line["bbox"][3], 12)
+            if abs(line["center"][1] - previous["center"][1]) <= 0.55 * max_height:
+                rows[-1].append(line)
+                continue
+        rows.append([line])
+    return [
+        "  ".join(
+            segment["text"] for segment in sorted(row, key=lambda item: item["bbox"][0])
+        )
+        for row in rows
+    ]
+
+
+def _norm_text(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def diff_lines(
+    previous: list[dict[str, Any]] | None,
+    current: list[dict[str, Any]],
+    max_dist: float = 64.0,
+) -> dict[str, Any]:
+    """Find added/removed lines by normalized text and nearby screen position."""
+    old = previous or []
+    used = [False] * len(old)
+    added: list[dict[str, Any]] = []
+    unchanged = 0
+    for line in current:
+        normalized = _norm_text(line["text"])
+        x, y = line["center"]
+        best_index = -1
+        best_distance = float("inf")
+        for index, candidate in enumerate(old):
+            if used[index] or _norm_text(candidate["text"]) != normalized:
+                continue
+            old_x, old_y = candidate["center"]
+            distance = float(np.hypot(x - old_x, y - old_y))
+            if distance <= max_dist and distance < best_distance:
+                best_index = index
+                best_distance = distance
+        if best_index >= 0:
+            used[best_index] = True
+            unchanged += 1
+        else:
+            added.append(line)
+    removed = [line for index, line in enumerate(old) if not used[index]]
+    return {
+        "has_baseline": previous is not None,
+        "changed": bool(added or removed),
+        "unchanged_line_count": unchanged,
+        "added_lines": added,
+        "removed_lines": removed,
+    }
+
+
+def find_text(
+    tree: dict,
+    query: str,
+    nth: int = 0,
+    exact: bool = False,
+    near: list[int] | None = None,
+) -> list[dict]:
+    q = _norm_text(query) if exact else query.casefold().strip()
     nodes = flatten(tree)
     matches = []
     for n in nodes:
-        t = n["text"].casefold().strip()
+        t = _norm_text(n["text"]) if exact else n["text"].casefold().strip()
         if (exact and t == q) or (not exact and q in t):
             matches.append(n)
-    # prefer word-level hits and earlier screen position
-    matches.sort(key=lambda m: (m["level"] != "word", m["center"][1], m["center"][0]))
+    if near is not None and len(near) == 2:
+        nx, ny = near
+        matches.sort(
+            key=lambda match: (
+                float(np.hypot(match["center"][0] - nx, match["center"][1] - ny)),
+                match["level"] != "word",
+            )
+        )
+    else:
+        matches.sort(
+            key=lambda m: (m["level"] != "word", m["center"][1], m["center"][0])
+        )
     if nth < 0:
         return matches[nth:] if nth == -1 else matches
     return matches[nth:]
+
+
+def anchor_point(
+    bbox: list[int],
+    anchor: str = "center",
+    dx: int = 0,
+    dy: int = 0,
+    frame_w: int | None = None,
+    frame_h: int | None = None,
+) -> tuple[int, int]:
+    """Return a named point on a bbox plus a bounded pixel offset."""
+    x, y, width, height = bbox
+    anchors = {
+        "left": (x, round(y + height / 2)),
+        "right": (x + width, round(y + height / 2)),
+        "top": (round(x + width / 2), y),
+        "bottom": (round(x + width / 2), y + height),
+    }
+    bx, by = anchors.get(anchor, (round(x + width / 2), round(y + height / 2)))
+    cx, cy = bx + dx, by + dy
+    if frame_w is not None and frame_w > 0:
+        cx = max(0, min(frame_w - 1, cx))
+    if frame_h is not None and frame_h > 0:
+        cy = max(0, min(frame_h - 1, cy))
+    return (cx, cy)
 
 
 def crop_for(img, node: dict, pad: int = 24):

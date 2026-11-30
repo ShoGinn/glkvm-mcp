@@ -1,13 +1,14 @@
 # FastMCP server exposing the GLKVM (PiKVM kvmd fork) interactive session.
 #
 # Tools cover: screenshot + OCR element tree (blocks/lines/words with pixel
-# bboxes), absolute mouse (with GL's 90%-width calibration), full keyboard
+# bboxes), absolute mouse (calibrated from active screen bounds), full keyboard
 # (KeyboardEvent.code names, e.g. MetaLeft opens the Start menu), unicode
 # typing, human-interference detection, and a raw kvmd API passthrough.
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import io
 import json
@@ -26,7 +27,15 @@ from mcp.types import TextContent
 from PIL import Image as PILImage
 
 from .kvmd import GlkvmClient, GlkvmError, InputOutcomeUnknown, safe_error_details
-from .vision import Engine, build_tree, find_text
+from .vision import (
+    Engine,
+    anchor_point,
+    build_tree,
+    diff_lines,
+    extract_lines,
+    extract_text_rows,
+    find_text,
+)
 
 mcp = FastMCP(
     "glkvm",
@@ -46,7 +55,12 @@ mcp = FastMCP(
 
 client = GlkvmClient()
 ocr = Engine()
-_tree_cache: dict[tuple[str, str, bool, float], dict[str, Any]] = {}
+_tree_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+_last_lines_snapshot: dict[
+    tuple[tuple[int, int, int, int], bool, float], list[dict[str, Any]]
+] = {}
+_MAX_INSPECTION_LINES = 100
+_MAX_INSPECTION_CHARS = 32_768
 
 
 def _utc_now() -> str:
@@ -61,13 +75,28 @@ def _tree_for(
     min_score: float,
     force_refresh: bool = False,
     pixel_sha256: str | None = None,
+    region: list[int] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Return OCR for this frame and the exact options used to build its tree."""
     pixel_identity = pixel_sha256 or _pixel_sha256(img)
-    cache_key = (sha, pixel_identity, letters, float(min_score))
+    normalized_region = _norm_region(region, img.width, img.height)
+    region_key = normalized_region or (0, 0, img.width, img.height)
+    cache_key = (sha, pixel_identity, letters, float(min_score), region_key)
     if not force_refresh and cache_key in _tree_cache:
         return _tree_cache[cache_key], True
-    res, ocr_ms = ocr.run(img, 1.0)
+    crop = (
+        img.crop(
+            (
+                normalized_region[0],
+                normalized_region[1],
+                normalized_region[0] + normalized_region[2],
+                normalized_region[1] + normalized_region[3],
+            )
+        )
+        if normalized_region
+        else img
+    )
+    res, ocr_ms = ocr.run(crop, 1.0)
     tree = build_tree(
         res,
         img.width,
@@ -77,6 +106,9 @@ def _tree_for(
         ocr_ms,
         letters=letters,
         min_score=min_score,
+        offset_x=normalized_region[0] if normalized_region else 0,
+        offset_y=normalized_region[1] if normalized_region else 0,
+        region=list(normalized_region) if normalized_region else None,
     )
     _tree_cache[cache_key] = tree
     while len(_tree_cache) > 16:
@@ -248,6 +280,8 @@ async def _snap() -> tuple[PILImage.Image, dict[str, Any]]:
     info = {
         "frame_sha": sha,
         "resolution": {"width": img.width, "height": img.height},
+        "active_left_px": getattr(client, "active_bounds", (0, img.width))[0],
+        "active_width_px": getattr(client, "active_bounds", (0, img.width))[1],
         "ms_since_frame_capture": None,
         "cached_element_tree": any(
             key[:2] == (sha, pixel_identity) for key in _tree_cache
@@ -257,15 +291,354 @@ async def _snap() -> tuple[PILImage.Image, dict[str, Any]]:
 
 
 def _scale_img(img: PILImage.Image, max_w: int, quality: int) -> tuple[bytes, float]:
-    if img.width > max_w:
+    if max_w > 0 and img.width > max_w:
         r = max_w / img.width
-        img = img.resize((max_w, int(img.height * r)))
+        img = img.resize((max_w, max(1, int(img.height * r))))
         scale = r
     else:
         scale = 1.0
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=quality)
     return buf.getvalue(), scale
+
+
+def _norm_region(
+    region: list[int] | None, width: int, height: int
+) -> tuple[int, int, int, int] | None:
+    if region is None:
+        return None
+    if len(region) != 4:
+        raise GlkvmError("region must be [x, y, width, height]", category="validation")
+    try:
+        x, y, w, h = (int(value) for value in region)
+    except (TypeError, ValueError) as exc:
+        raise GlkvmError(
+            "region values must be integers", category="validation"
+        ) from exc
+    if x < 0 or y < 0 or w < 4 or h < 4 or x + w > width or y + h > height:
+        raise GlkvmError(
+            "region must fit within the current screen", category="validation"
+        )
+    return (x, y, w, h)
+
+
+def _compact_size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
+def _bound_inspection(payload: dict[str, Any]) -> dict[str, Any]:
+    """Cap OCR lines and serialized size without mutating cached OCR trees."""
+    payload = copy.deepcopy(payload)
+    line_keys = {"lines", "matches", "added_lines", "removed_lines"}
+    omitted = 0
+    blocks_omitted = 0
+    remaining = _MAX_INSPECTION_LINES
+
+    def cap_lines(value: Any) -> None:
+        nonlocal omitted, remaining
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if key in line_keys and isinstance(child, list):
+                    omitted += max(0, len(child) - remaining)
+                    value[key] = child[:remaining]
+                    remaining = max(0, remaining - len(child))
+                    cap_lines(value[key])
+                else:
+                    cap_lines(child)
+        elif isinstance(value, list):
+            for child in value:
+                cap_lines(child)
+
+    def refresh_counts(value: Any) -> None:
+        if isinstance(value, dict):
+            blocks = value.get("blocks")
+            if isinstance(blocks, list):
+                value["counts"] = {
+                    "blocks": len(blocks),
+                    "lines": sum(len(block.get("lines", [])) for block in blocks),
+                }
+            for child in value.values():
+                refresh_counts(child)
+        elif isinstance(value, list):
+            for child in value:
+                refresh_counts(child)
+
+    def prune_empty_blocks(value: Any) -> None:
+        nonlocal blocks_omitted
+        if isinstance(value, dict):
+            blocks = value.get("blocks")
+            if isinstance(blocks, list):
+                kept = [
+                    block
+                    for block in blocks
+                    if isinstance(block, dict)
+                    and isinstance(block.get("lines"), list)
+                    and block["lines"]
+                ]
+                blocks_omitted += len(blocks) - len(kept)
+                value["blocks"] = kept
+                for block in kept:
+                    prune_empty_blocks(block)
+            else:
+                for child in value.values():
+                    prune_empty_blocks(child)
+        elif isinstance(value, list):
+            for child in value:
+                prune_empty_blocks(child)
+
+    cap_lines(payload)
+    prune_empty_blocks(payload)
+    refresh_counts(payload)
+    truncated = omitted > 0 or blocks_omitted > 0
+
+    def text_refs(value: Any, key: str | None = None) -> list[tuple[Any, Any, str]]:
+        refs: list[tuple[Any, Any, str]] = []
+        if isinstance(value, dict):
+            if isinstance(value.get("text"), str):
+                refs.append((value, "text", value["text"]))
+            for child_key, child in value.items():
+                if child_key != "text":
+                    refs.extend(text_refs(child, child_key))
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                if isinstance(child, str) and key in line_keys:
+                    refs.append((value, index, child))
+                else:
+                    refs.extend(text_refs(child, key))
+        return refs
+
+    def drop_words(value: Any) -> None:
+        if isinstance(value, dict):
+            value.pop("words", None)
+            for child in value.values():
+                drop_words(child)
+        elif isinstance(value, list):
+            for child in value:
+                drop_words(child)
+
+    def remove_last_line(value: Any) -> bool:
+        if isinstance(value, dict):
+            for key in reversed(list(value)):
+                child = value[key]
+                if key in line_keys and isinstance(child, list) and child:
+                    child.pop()
+                    return True
+            for child in reversed(list(value.values())):
+                if remove_last_line(child):
+                    return True
+        elif isinstance(value, list):
+            for child in reversed(value):
+                if remove_last_line(child):
+                    return True
+        return False
+
+    def update_truncation() -> None:
+        if not truncated:
+            return
+        details = {
+            "lines_omitted": omitted,
+            "characters_limit": _MAX_INSPECTION_CHARS,
+        }
+        if blocks_omitted:
+            details["blocks_omitted"] = blocks_omitted
+        payload["truncated"] = True
+        payload["truncation"] = details
+
+    while True:
+        update_truncation()
+        if _compact_size(payload) <= _MAX_INSPECTION_CHARS:
+            break
+        truncated = True
+        update_truncation()
+        drop_words(payload)
+        refs = text_refs(payload)
+        largest = max(refs, key=lambda ref: len(ref[2]), default=None)
+        if largest and largest[2]:
+            container, key, text = largest
+            container[key] = text[: max(0, len(text) - max(1, len(text) // 4))]
+        elif remove_last_line(payload):
+            omitted += 1
+            refresh_counts(payload)
+        else:
+            old_blocks_omitted = blocks_omitted
+            prune_empty_blocks(payload)
+            if blocks_omitted == old_blocks_omitted:
+                break
+            refresh_counts(payload)
+
+    update_truncation()
+    if _compact_size(payload) > _MAX_INSPECTION_CHARS:
+        # Retain the action result and frame identity if an unexpected payload
+        # cannot be reduced through the OCR fields above.
+        keys = (
+            "ok",
+            "frame",
+            "mode",
+            "clicked",
+            "key",
+            "action",
+            "keys",
+            "notches",
+            "direction",
+            "px",
+            "button",
+            "clicks",
+            "characters_typed",
+            "observation_error",
+        )
+        payload = {key: payload[key] for key in keys if key in payload}
+        payload["truncated"] = True
+        payload["error"] = "inspection output exceeded the configured size limit"
+        payload["truncation"] = {"characters_limit": _MAX_INSPECTION_CHARS}
+        if _compact_size(payload) > _MAX_INSPECTION_CHARS:
+            payload = {
+                "ok": payload.get("ok", False),
+                "truncated": True,
+                "error": "inspection output exceeded the configured size limit",
+            }
+    return payload
+
+
+def _json_tool_result(
+    payload: dict[str, Any], image: Image | None = None
+) -> ToolResult:
+    """Return compact JSON text whose visible text block obeys the output cap."""
+    bounded = _bound_inspection(payload)
+    serialized = json.dumps(bounded, ensure_ascii=False, separators=(",", ":"))
+    content: list[Any] = []
+    if image is not None:
+        content.append(image)
+    content.append(TextContent(text=serialized))
+    return ToolResult(content=content, structured_content=bounded)
+
+
+async def _prepare_action(
+    inspect_after: str,
+    region: list[int] | None,
+    *,
+    require_geometry: bool = False,
+    frame: PILImage.Image | None = None,
+) -> PILImage.Image | None:
+    """Validate any ROI before input and save a diff baseline when requested."""
+    need_frame = require_geometry or region is not None or inspect_after == "diff"
+    if need_frame and frame is None:
+        frame, info = await _snap()
+    elif frame is not None:
+        info = {"frame_sha": _pixel_sha256(frame)}
+    else:
+        info = {}
+    normalized_region = (
+        _norm_region(region, frame.width, frame.height) if frame is not None else None
+    )
+    if inspect_after == "diff" and frame is not None:
+        tree, _ = _tree_for(
+            frame,
+            info["frame_sha"],
+            letters=False,
+            min_score=0.45,
+            region=list(normalized_region) if normalized_region else None,
+        )
+        region_key = normalized_region or (0, 0, frame.width, frame.height)
+        _remember_lines(region_key, extract_lines(tree), False, 0.45)
+    return frame
+
+
+def _remember_lines(
+    region: tuple[int, int, int, int],
+    lines: list[dict[str, Any]],
+    letters: bool,
+    min_score: float,
+) -> None:
+    key = (region, letters, round(float(min_score), 3))
+    _last_lines_snapshot[key] = lines
+    while len(_last_lines_snapshot) > 32:
+        _last_lines_snapshot.pop(next(iter(_last_lines_snapshot)))
+
+
+async def _with_post_action(
+    payload: dict[str, Any],
+    *,
+    inspect_after: str = "none",
+    return_screenshot: bool = False,
+    settle_ms: int = 250,
+    region: list[int] | None = None,
+    max_width: int = 1920,
+) -> Any:
+    """Return bounded OCR and/or a screenshot after an input action."""
+    if inspect_after == "none" and not return_screenshot:
+        return payload
+    try:
+        await asyncio.sleep(max(0, min(5000, int(settle_ms))) / 1000)
+        img, info = await _snap()
+        normalized_region = _norm_region(region, img.width, img.height)
+        tree: dict[str, Any] | None = None
+        if inspect_after != "none":
+            tree, _ = _tree_for(
+                img,
+                info["frame_sha"],
+                letters=False,
+                min_score=0.45,
+                force_refresh=True,
+                region=list(normalized_region) if normalized_region else None,
+            )
+            region_key = normalized_region or (0, 0, img.width, img.height)
+            key = (region_key, False, 0.45)
+            current = extract_lines(tree)
+            previous = _last_lines_snapshot.get(key)
+            _remember_lines(region_key, current, False, 0.45)
+            if inspect_after == "lines":
+                payload["inspection"] = {
+                    "frame": tree["frame"],
+                    "lines": current,
+                }
+            elif inspect_after == "text":
+                payload["inspection"] = {
+                    "frame": tree["frame"],
+                    "lines": extract_text_rows(tree),
+                }
+            elif inspect_after == "diff":
+                payload["inspection"] = {
+                    "frame": tree["frame"],
+                    **diff_lines(previous, current),
+                }
+            elif inspect_after == "tree":
+                payload["inspection"] = tree
+        if not return_screenshot:
+            return _json_tool_result(payload)
+        view = (
+            img.crop(
+                (
+                    normalized_region[0],
+                    normalized_region[1],
+                    normalized_region[0] + normalized_region[2],
+                    normalized_region[1] + normalized_region[3],
+                )
+            )
+            if normalized_region
+            else img
+        )
+        data, scale = _scale_img(view, max_width, 80)
+        payload["screenshot"] = {
+            **info,
+            "image_width": round(view.width * scale),
+            "image_height": round(view.height * scale),
+            "scale": round(scale, 6),
+            "image_origin_px": [
+                normalized_region[0] if normalized_region else 0,
+                normalized_region[1] if normalized_region else 0,
+            ],
+            "region": list(normalized_region) if normalized_region else None,
+        }
+        return _json_tool_result(payload, Image(data=data, format="jpeg"))
+    except Exception as exc:
+        # The input action already completed. Return that fact explicitly so
+        # clients do not repeat the action just because observation failed.
+        payload["observation_error"] = {
+            "status": "action_completed_observation_failed",
+            "error": "input completed, but the follow-up observation failed; inspect before retrying",
+            "failure": safe_error_details(exc),
+        }
+        return _json_tool_result(payload)
 
 
 # ---------------------------------------------------------------- screenshot
@@ -496,29 +869,103 @@ async def screen_elements(
     min_score: float = 0.45,
     max_width: int = 1600,
     force_refresh: bool = False,
+    mode: Literal["tree", "lines", "text", "find", "diff"] = "tree",
+    region: list[int] | None = None,
+    include_image: bool = True,
+    query: str | None = None,
+    exact: bool = False,
+    near: list[int] | None = None,
 ) -> ToolResult:
-    """OCR the live screen into a clickable element tree.
+    """OCR the live screen into a tree or compact, regional text observation.
 
-    Structure: blocks -> lines -> words (and optionally letters), each word with
-    an id, text, and bbox [x,y,w,h] in full-resolution screen pixels (2560x1440).
-    Word/letter boxes inside a line are width-estimated and accurate to a few px;
-    line boxes come from OCR and are precise. Also returns a downscaled image so
-    you can see the frame the tree describes.
+    Modes: tree (default), lines, text, find, and diff. Regions are cropped for
+    OCR while returned boxes remain in full-screen pixels. Set include_image=False
+    when you only need OCR. Results are bounded to 100 lines and 32,768 characters.
 
     Use force_refresh to re-OCR even if the frame hasn't changed."""
-    img, sha = await client.snapshot()
+    if query is not None and len(query) > 512:
+        return _structured_error(
+            {"ok": False, "error": "query exceeds the 512 character limit"}
+        )
+    if near is not None and len(near) != 2:
+        return _structured_error({"ok": False, "error": "near must be [x, y]"})
+    img, info = await _snap()
+    normalized_region = _norm_region(region, img.width, img.height)
     tree, cached = _tree_for(
-        img, sha, letters=letters, min_score=min_score, force_refresh=force_refresh
+        img,
+        info["frame_sha"],
+        letters=letters,
+        min_score=min_score,
+        force_refresh=force_refresh,
+        region=list(normalized_region) if normalized_region else None,
     )
-    data, scale = _scale_img(img, max_width, 80)
-    return ToolResult(
-        content=[
-            Image(data=data, format="jpeg"),
-            # JSON text block so text clients can read the tree without an image decoder
-            json.dumps(tree),
-        ],
-        structured_content=tree,
-    )
+    current_lines = extract_lines(tree)
+    region_key = normalized_region or (0, 0, img.width, img.height)
+    baseline_key = (region_key, letters, round(float(min_score), 3))
+    previous_lines = _last_lines_snapshot.get(baseline_key)
+    _remember_lines(region_key, current_lines, letters, min_score)
+    resolved_mode = "find" if mode == "tree" and query else mode
+    frame_meta = {
+        **tree["frame"],
+        "active_left_px": info["active_left_px"],
+        "active_width_px": info["active_width_px"],
+        "cached": cached,
+    }
+    if resolved_mode == "lines":
+        result: dict[str, Any] = {
+            "frame": frame_meta,
+            "mode": "lines",
+            "lines": current_lines,
+        }
+    elif resolved_mode == "text":
+        rows = extract_text_rows(tree)
+        result = {
+            "frame": frame_meta,
+            "mode": "text",
+            "line_count": len(rows),
+            "lines": rows,
+        }
+    elif resolved_mode == "find":
+        matches = find_text(tree, query or "", exact=exact, near=near)
+        result = {
+            "frame": frame_meta,
+            "mode": "find",
+            "query": query or "",
+            "match_count": len(matches),
+            "matches": matches,
+        }
+    elif resolved_mode == "diff":
+        result = {
+            "frame": frame_meta,
+            "mode": "diff",
+            **diff_lines(previous_lines, current_lines),
+        }
+    elif resolved_mode == "tree":
+        result = {**tree, "frame": frame_meta}
+    else:
+        return _structured_error(
+            {"ok": False, "error": "unsupported screen_elements mode"}
+        )
+    image_content: Image | None = None
+    if include_image:
+        view = (
+            img.crop(
+                (
+                    normalized_region[0],
+                    normalized_region[1],
+                    normalized_region[0] + normalized_region[2],
+                    normalized_region[1] + normalized_region[3],
+                )
+            )
+            if normalized_region
+            else img
+        )
+        data, scale = _scale_img(view, max_width, 80)
+        result["frame"]["image_w"] = round(view.width * scale)
+        result["frame"]["image_h"] = round(view.height * scale)
+        result["frame"]["scale"] = round(scale, 6)
+        image_content = Image(data=data, format="jpeg")
+    return _json_tool_result(result, image_content)
 
 
 # ---------------------------------------------------------------- click helpers
@@ -531,16 +978,23 @@ async def click_at(
     button: Literal["left", "right", "middle"] = "left",
     clicks: int = 1,
     gap_ms: int = 90,
-) -> dict:
+    inspect_after: Literal["none", "lines", "diff", "text", "tree"] = "none",
+    return_screenshot: bool = False,
+    settle_ms: int = 250,
+    region: list[int] | None = None,
+) -> Any:
     """Move the target's mouse to (x, y) in screen pixels and click.
 
-    clicks=2 for double-click. The cursor lands exactly at (x, y) up to -2/+1 px."""
+    clicks=2 for double-click. `inspect_after` or `return_screenshot` captures
+    the resulting screen in this same call. Coordinates use calibration from a
+    fresh frame captured before input."""
+    await _prepare_action(inspect_after, region, require_geometry=True)
     foreign = await client.interference_check()
     for i in range(max(1, clicks)):
         if i:
             await asyncio.sleep(gap_ms / 1000)
         await client.mouse_click(x, y, button)
-    return {
+    result = {
         "ok": True,
         "clicked": [x, y],
         "button": button,
@@ -548,6 +1002,13 @@ async def click_at(
         "note": "cursor tip lands at the given px",
         "interference": foreign,
     }
+    return await _with_post_action(
+        result,
+        inspect_after=inspect_after,
+        return_screenshot=return_screenshot,
+        settle_ms=settle_ms,
+        region=region,
+    )
 
 
 @mcp.tool()
@@ -557,16 +1018,39 @@ async def click_text(
     button: Literal["left", "right", "middle"] = "left",
     exact: bool = False,
     letters: bool = False,
-) -> dict:
+    region: list[int] | None = None,
+    near: list[int] | None = None,
+    anchor: Literal["center", "left", "right", "top", "bottom"] = "center",
+    dx: int = 0,
+    dy: int = 0,
+    inspect_after: Literal["none", "lines", "diff", "text", "tree"] = "none",
+    return_screenshot: bool = False,
+    settle_ms: int = 250,
+) -> Any:
     """OCR the live screen and click the text matching query.
 
     Matches words and lines (case-insensitive substring unless exact=True);
     nth picks among multiple matches (default first at top-left). Returns the
     matched text and bbox. Requires a positive match to move - never guesses
     coordinates."""
-    img, sha = await client.snapshot()
-    tree, _ = _tree_for(img, sha, letters=letters, min_score=0.45)
-    matches = find_text(tree, query, nth, exact)
+    if len(query) > 512:
+        return _structured_error(
+            {"ok": False, "error": "query exceeds the 512 character limit"}
+        )
+    if near is not None and len(near) != 2:
+        return _structured_error({"ok": False, "error": "near must be [x, y]"})
+    img, info = await _snap()
+    normalized_region = _norm_region(region, img.width, img.height)
+    tree, _ = _tree_for(
+        img,
+        info["frame_sha"],
+        letters=letters,
+        min_score=0.45,
+        region=list(normalized_region) if normalized_region else None,
+    )
+    if inspect_after == "diff":
+        await _prepare_action(inspect_after, region, frame=img)
+    matches = find_text(tree, query, nth, exact, near=near)
     if not matches:
         return {
             "ok": False,
@@ -575,15 +1059,26 @@ async def click_text(
             "matches": [],
         }
     m = matches[0]
-    cx, cy = m["center"]
-    await client.interference_check()
+    cx, cy = anchor_point(
+        m["bbox"], anchor, dx, dy, frame_w=img.width, frame_h=img.height
+    )
+    foreign = await client.interference_check()
     await client.mouse_click(cx, cy, button)
-    return {
+    result = {
         "ok": True,
         "clicked": [round(cx), round(cy)],
         "target": m,
         "alternatives": [{"id": n["id"], "text": n["text"]} for n in matches[1:8]],
+        "anchor": anchor,
+        "interference": foreign,
     }
+    return await _with_post_action(
+        result,
+        inspect_after=inspect_after,
+        return_screenshot=return_screenshot,
+        settle_ms=settle_ms,
+        region=region,
+    )
 
 
 # ---------------------------------------------------------------- mouse
@@ -592,13 +1087,14 @@ async def click_text(
 @mcp.tool()
 async def move_mouse(x: int, y: int) -> dict:
     """Move the target's cursor to (x, y) in screen pixels (no click)."""
+    await _snap()
     v = await client.mouse_move(x, y)
+    active_left, active_width = client.active_bounds
     return {
         "ok": True,
         "px": [x, y],
         "device_int16": v,
-        "note": "reachable x range is the middle 90% of the frame (GL firmware quirk); "
-        "use mouse_relative for the extreme edges",
+        "active_bounds": {"left_px": active_left, "width_px": active_width},
     }
 
 
@@ -607,7 +1103,7 @@ async def mouse_relative(
     dx: int = 0,
     dy: int = 0,
 ) -> dict:
-    """Nudge the cursor by a relative delta (for the unreachable 5% screen edges)."""
+    """Nudge the cursor by a relative delta, clamped to the device's range."""
     await client.request(
         "POST",
         "/api/hid/events/send_mouse_relative",
@@ -629,6 +1125,7 @@ async def drag(
     """Press at (x1,y1), interpolate to (x2,y2), release. Screen-pixel coords."""
     if not (1 <= steps <= 60):
         return {"ok": False, "error": "steps must be 1..60"}
+    await _snap()
     await client.interference_check()
     await client.mouse_move(x1, y1)
     await asyncio.sleep(settle_ms / 1000)
@@ -649,12 +1146,34 @@ async def scroll(
     direction: Literal["down", "up", "left", "right"] = "down",
     x: int | None = None,
     y: int | None = None,
-) -> dict:
+    inspect_after: Literal["none", "lines", "diff", "text", "tree"] = "none",
+    return_screenshot: bool = False,
+    settle_ms: int = 250,
+    region: list[int] | None = None,
+) -> Any:
     """Scroll the wheel (optionally after moving to x,y). notches = wheel detents."""
+    if (x is None) != (y is None):
+        return _structured_error(
+            {"ok": False, "error": "x and y must be provided together"}
+        )
+    await _prepare_action(
+        inspect_after,
+        region,
+        require_geometry=x is not None,
+    )
     if x is not None and y is not None:
         await client.mouse_move(x, y)
     await client.scroll(notches, direction)
-    return {"ok": True, "notches": notches, "direction": direction}
+    result = {"ok": True, "notches": notches, "direction": direction}
+    if x is not None and y is not None:
+        result["px"] = [x, y]
+    return await _with_post_action(
+        result,
+        inspect_after=inspect_after,
+        return_screenshot=return_screenshot,
+        settle_ms=settle_ms,
+        region=region,
+    )
 
 
 # ---------------------------------------------------------------- keyboard
@@ -664,37 +1183,80 @@ async def scroll(
 async def key(
     name: str,
     action: Literal["tap", "down", "up"] = "tap",
-) -> dict:
+    inspect_after: Literal["none", "lines", "diff", "text", "tree"] = "none",
+    return_screenshot: bool = False,
+    settle_ms: int = 250,
+    region: list[int] | None = None,
+) -> Any:
     """Send a keyboard key by KeyboardEvent.code name (MetaLeft, KeyA, Enter, F5,
     Escape, Numpad1, Space, ArrowLeft, ControlLeft, ShiftLeft, AltLeft, ...).
 
     MetaLeft tap opens the Start menu. Use key_combo for chorded shortcuts."""
+    await _prepare_action(inspect_after, region)
     if action == "tap":
         await client.key_tap(name)
     elif action == "down":
         await client.key_down(name)
     else:
         await client.key_up(name)
-    return {"ok": True, "key": name, "action": action}
+    return await _with_post_action(
+        {"ok": True, "key": name, "action": action},
+        inspect_after=inspect_after,
+        return_screenshot=return_screenshot,
+        settle_ms=settle_ms,
+        region=region,
+    )
 
 
 @mcp.tool()
-async def key_combo(keys: list[str]) -> dict:
+async def key_combo(
+    keys: list[str],
+    inspect_after: Literal["none", "lines", "diff", "text", "tree"] = "none",
+    return_screenshot: bool = False,
+    settle_ms: int = 250,
+    region: list[int] | None = None,
+) -> Any:
     """Send a chorded shortcut, e.g. ["MetaLeft", "KeyE"] (Win+E File Explorer),
     ["ControlLeft", "ShiftLeft", "KeyR"], ["AltLeft", "Tab"]. Pressed in order,
     released in reverse."""
+    await _prepare_action(inspect_after, region)
     await client.key_combo(keys)
-    return {"ok": True, "keys": keys}
+    return await _with_post_action(
+        {"ok": True, "keys": keys},
+        inspect_after=inspect_after,
+        return_screenshot=return_screenshot,
+        settle_ms=settle_ms,
+        region=region,
+    )
 
 
 @mcp.tool()
 async def type_text(
-    text: str, delay_ms: int = 10, echo_text: bool = True
-) -> dict[str, Any] | ToolResult:
+    text: str,
+    delay_ms: int = 10,
+    echo_text: bool = True,
+    inspect_after: Literal["none", "lines", "diff", "text", "tree"] = "none",
+    return_screenshot: bool = False,
+    settle_ms: int = 250,
+    region: list[int] | None = None,
+) -> Any:
     """Type unicode text on the target via kvmd's keysym printer (server-side
     layout translation). Click a text field first. Set echo_text=False to omit
     the typed value from the result; tool arguments may still be logged, so this
     is not a secret-safe input channel."""
+    try:
+        await _prepare_action(inspect_after, region)
+    except Exception as exc:
+        return _structured_error(
+            {
+                "ok": False,
+                "status": "rejected",
+                "typing_started": False,
+                "characters_requested": len(text),
+                "error": "typing request rejected before input",
+                "failure": safe_error_details(exc),
+            }
+        )
     try:
         await client.type_text(text, delay_ms / 1000)
     except InputOutcomeUnknown as exc:
@@ -730,8 +1292,16 @@ async def type_text(
             }
         )
     if echo_text:
-        return {"ok": True, "typed": text}
-    return {"ok": True, "characters_typed": len(text)}
+        result = {"ok": True, "typed": text}
+    else:
+        result = {"ok": True, "characters_typed": len(text)}
+    return await _with_post_action(
+        result,
+        inspect_after=inspect_after,
+        return_screenshot=return_screenshot,
+        settle_ms=settle_ms,
+        region=region,
+    )
 
 
 # ---------------------------------------------------------------- file transfer
@@ -936,18 +1506,32 @@ async def kvmd_api(
     path: str,
     query: dict[str, Any] | None = None,
     data: dict[str, Any] | None = None,
+    as_json: bool = False,
 ) -> Any:
     """Raw passthrough to the kvmd HTTP API (auth handled), e.g.
     GET /api/hid (LEDs), GET /api/hid/inactivity, GET /api/msd, /api/log ...
 
-    path is the kvmd path under /api (e.g. "/api/hid"). Returns parsed JSON."""
+    path is the kvmd path under /api (e.g. "/api/hid"). Returns parsed JSON.
+    Set as_json=True for endpoints that require a JSON request body."""
     if not path.startswith("/api"):
         return {"error": "path must start with /api"}
-    r = await client.request(method, path, query=query, data=data)
+    r = await client.request(
+        method,
+        path,
+        query=query,
+        json_body=data if as_json else None,
+        data=None if as_json else data,
+    )
     try:
         return r.json()
     except Exception:
         return {"status": r.status_code, "text": r.text[:500]}
+
+
+@mcp.tool()
+async def video_state() -> dict[str, Any]:
+    """Read HDMI signal, source resolution, and capture rate without changing state."""
+    return {"ok": True, **await client.video_state()}
 
 
 def main() -> None:
