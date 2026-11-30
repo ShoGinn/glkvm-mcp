@@ -6,6 +6,12 @@ Original authorship and history remain in Git. See [fork stewardship](docs/FORK.
 
 ## Unreleased
 
+### 2026-11-30 — Codex integration setup
+
+- Document Codex's stdio configuration, absolute launch paths, password
+  forwarding and private-config alternative, timeouts, and read-only connection
+  checks. Explain reconnecting after checkout or dependency updates.
+
 ### 2026-11-30 — reliable native print pacing
 
 - Request kvmd's native slow-print mode and a minimum 30 ms event delay.

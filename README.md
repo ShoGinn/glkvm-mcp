@@ -78,6 +78,76 @@ from the launching environment (do not commit credentials):
 The configuration variables above are read at startup, except the MSD opt-in
 and artifact directory, which are checked when those tools are called.
 
+## Codex integration
+
+Install the fork and its locked dependencies using
+[installation and startup](#installation-and-startup) first. Codex launches
+this server as a local stdio process; it does not need an HTTP MCP URL or a
+separately running server.
+
+From the fork checkout, run `command -v uv` and `pwd` to find the absolute
+executable and checkout paths. Add the following to your user-level
+`~/.codex/config.toml`, replacing the paths and device hostname. If a `glkvm`
+entry already exists, update it rather than adding duplicate TOML tables.
+
+```toml
+[mcp_servers.glkvm]
+command = "/absolute/path/to/uv"
+args = ["run", "--frozen", "python", "-m", "glkvm_mcp.server"]
+cwd = "/absolute/path/to/glkvm-mcp"
+env_vars = ["GLKVM_PASSWORD"]
+startup_timeout_sec = 30
+tool_timeout_sec = 600
+
+[mcp_servers.glkvm.env]
+GLKVM_HOST = "glkvm.lan"
+GLKVM_USER = "admin"
+# Optional: choose a native keymap that matches the target OS layout.
+# GLKVM_KEYMAP = "en-us"
+```
+
+Use absolute paths so startup does not depend on the desktop app's `PATH` or
+the current Codex project's working directory. The longer tool timeout allows
+for the server's bounded typing phase plus preflight and observation; Codex's
+default tool timeout is 60 seconds.
+
+`env_vars` forwards `GLKVM_PASSWORD` from the environment of the Codex process.
+Supply it through your secret manager or shell environment before launching
+Codex. A later export in another terminal does not update an already-running
+desktop app's environment.
+
+If environment forwarding is unavailable for your desktop launch, remove the
+`env_vars` line and add this entry inside the existing
+`[mcp_servers.glkvm.env]` table in your private user configuration:
+
+```toml
+GLKVM_PASSWORD = "<device-password>"
+```
+
+This alternative stores the password locally in plaintext. Keep that user
+configuration private and out of version control; never put the real password
+in a repository's `.codex/config.toml` or `.mcp.json`. TOML `env` values are
+literal strings, so use `env_vars` for forwarding rather than writing
+`"$GLKVM_PASSWORD"` as the value.
+
+Restart Codex or reconnect its GLKVM MCP connection after setup or a server
+update. Check registration with:
+
+```sh
+codex mcp list
+```
+
+That checks configuration, not device connectivity. In Codex, first ask for
+`video_state`, then a fresh `observe_screen(max_lines=10)` observation. Confirm
+the expected target before using keyboard or mouse tools. The fork exposes
+`observe_screen` and `refresh_auth`; if those tools are missing, check the
+configured `cwd`, Git branch, and MCP connection before sending input.
+
+After pulling updates into that checkout, run `uv sync --locked` there and
+reconnect the MCP server. An existing connection can retain the previously
+loaded code and tool list. For more client options, see the
+[official Codex MCP configuration guide](https://developers.openai.com/codex/mcp#configure-with-configtoml).
+
 ## Tools
 
 Screen:
